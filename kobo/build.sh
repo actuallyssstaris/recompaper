@@ -77,9 +77,9 @@ cp "$OUT/arm/EmeraldRecomp" "$PKG/"
 (cd "$OUT/arm" && find . -maxdepth 4 -name '*.toml' -not -path './generated/*'     -not -path './host-tools/*' -not -path './CMakeFiles/*' -not -path './mods/*'     -exec cp --parents {} "$PKG/" \;)
 cp -r "$ROOT/mods/preloaded" "$PKG/mods"
 cp "$ROOT/kobo/packaging/state.toml" "$PKG/mods/state.toml"
-cp "$ROOT/kobo/packaging/emerald.sh" "$ROOT/kobo/packaging/kobo.ini" "$ROOT/kobo/README.md" "$PKG/"
+cp "$ROOT/kobo/packaging/emerald.sh" "$ROOT/kobo/packaging/kobo.ini" "$PKG/"
 cp "$ROOT/kobo/packaging/nickelmenu" "$OUT/package/.adds/nm/emerald"
-cp "$ROOT/LICENSE" "$ROOT/PERMISSIONS.md" "$PKG/"
+cp "$ROOT/README.md" "$ROOT/LICENSE" "$ROOT/PERMISSIONS.md" "$PKG/"
 chmod +x "$PKG/emerald.sh" "$PKG/EmeraldRecomp"
 (cd "$OUT/package" && zip -qr "$OUT/EmeraldRecomp-kobo.zip" .adds)
 echo "-> $OUT/EmeraldRecomp-kobo.zip  (unzip onto the Kobo's root, then add emerald.gba to .adds/emerald/)"

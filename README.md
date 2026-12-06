@@ -1,207 +1,111 @@
-# EmeraldRecomp — Pokémon Emerald, Recompiled
+<div align="center">
 
-> _This recompilation is a **byproduct of developing
-> [gbarecomp](https://github.com/mstan/gbarecomp)** — the games are the proving ground, the framework is the goal.
-> **These are in-development previews, not finished ports — expect rough
-> edges**, and depth will keep landing over months, not days. My time for any
-> one title is limited, so I ask for your patience. Contributions are welcome —
-> testing, issues, and PRs to the game or framework all help and will
-> accelerate this game's polish. More on the why at:
-> [Recomp + AI: 5 Months Later »](https://1379.tech/recomp-ai-5-months-later/)_
+# recompaper
 
-Static recompilation of **Pokémon Emerald** (Game Boy Advance) to native PC, built
-on the [`gbarecomp`](https://github.com/mstan/gbarecomp) framework.
+**Pokémon Emerald on a Kobo e-reader, running natively.**
 
-Its Gen3 siblings live in
-[`FireRedLeafGreenRecomp`](https://github.com/mstan/FireRedLeafGreenRecomp) (FireRed + LeafGreen) and
-[`RubySapphireRecomp`](https://github.com/mstan/RubySapphireRecomp) (Ruby + Sapphire).
+A port of [EmeraldRecomp](https://github.com/mstan/EmeraldRecomp) to the Kobo Clara Colour, in colour or grayscale, held upright or sideways.
 
-> ### Status — playable bring-up (v0.0.1), and self-improving
->
-> This is a **static-recompilation base + runner**, not a finished port. Emerald
-> **boots through the BIOS intro to the title screen and into gameplay**. It is
-> **early** — not every code path is statically recompiled yet, and content has
-> not been exhaustively tested. (Emerald's RTC and its larger battle/contest engine
-> are the notable deltas from the other Gen3 games.)
->
-> **It gets better the more you play.** Any code path the static recompiler hasn't
-> covered runs through a built-in **interpreter the first time it's hit**, then is
-> **JIT-compiled to native** (in-process, no toolchain needed) and **remembered on
-> disk** — so the next launch runs it natively from the start. Interpreted once,
-> native ever after; coverage grows toward fully-native as the game is played. See
-> [How it self-improves](#how-it-self-improves).
+[![build](https://img.shields.io/github/actions/workflow/status/actuallyssstaris/recompaper/kobo.yml?style=flat-square&color=44bb77)](https://github.com/actuallyssstaris/recompaper/actions)
+[![license](https://img.shields.io/badge/license-see%20LICENSE-66ccff?style=flat-square)](LICENSE)
+![platform](https://img.shields.io/badge/platform-Kobo-222?style=flat-square)
+
+[Getting started](#getting-started) · [Controls](#controls) · [Settings](#settings) · [Mods](#mods) · [Building](#building)
+
+</div>
 
 ---
 
-## Screenshots
+## Why it runs well
 
-*Native recompiled builds (no emulator), captured running the original ROM.*
+This isn't an emulator. EmeraldRecomp turns the game into native code ahead of time, so the Kobo's
+CPU runs it directly. The game always runs at 60 fps. Only the screen updates slower, because e-ink
+can't keep up, and only the part of the screen that changed gets redrawn.
 
----
+<table>
+<tr>
+<td width="50%" valign="top">
 
-### Viewport sizes
+**On the screen**
+- colour on the Kaleido panel, or grayscale with dithering
+- portrait, landscape or flipped landscape
+- three refresh modes: fast, balanced, quality
+- black and white Kobos switch to grayscale by themselves
 
-#### Emerald
+</td>
+<td width="50%" valign="top">
 
-| Original | Landscape | Portrait |
-| --- | --- | --- |
-| ![Emerald — Original](docs/screenshots/emerald-normal.png) | ![Emerald — Landscape](docs/screenshots/emerald-landscape.png) | ![Emerald — Portrait](docs/screenshots/emerald-portrait.png) |
+**Around it**
+- touch pad with a d-pad, A, B, L, R, Start and Select
+- menu on the power button
+- save and load states
+- turn mods on and off from the menu
 
-## What "static recompilation" means here
+</td>
+</tr>
+</table>
 
-The ROM's **ARM7TDMI machine code is statically translated to native C** — every
-function the game runs becomes a real generated C function. Unlike most recomp
-projects, BIOS services and console devices are provided by the shared engine's
-native path. A supplied BIOS remains available where required. The rest of the console — the PPU (graphics), APU + M4A sound engine, DMA, timers, the
-cartridge flash save chip + RTC, and hardware I/O — is modeled by the `gbarecomp`
-runtime.
+## Getting started
 
-Only **symbol metadata** (function names, addresses, sizes) from the
-[`pret/pokeemerald`](https://github.com/pret/pokeemerald) decompilation enters this
-repo — never its C source, build output, or toolchain. **The ROM is never
-redistributed**; you supply your own legally-dumped copy.
+1. Install [NickelMenu](https://pgaskin.net/NickelMenu/) on your Kobo.
+2. Grab `EmeraldRecomp-kobo.zip` from [Actions](https://github.com/actuallyssstaris/recompaper/actions) and unzip it onto the root of the Kobo.
+3. Put your own Emerald ROM (USA) in `.adds/emerald/emerald.gba`.
+4. Eject, then pick **Pokemon Emerald** from NickelMenu.
 
-## ROM
-
-| Target          | Game            | ROM (USA) | SHA-1                                      |
-|-----------------|-----------------|-----------|-------------------------------------------|
-| `EmeraldRecomp` | Pokémon Emerald | USA       | `f3ae088181bf583e55daf962a92bb46f4f1d07b7` |
-
-The runtime **refuses to launch on an unrecognized ROM** — the SHA-1 must match.
-
-## Quick start
-
-1. Download the latest `EmeraldRecomp-windows-x64` zip from
-   [Releases](../../releases) and extract it (or build from source — see below).
-2. Run `EmeraldRecomp`.
-3. Supply your own **legally-obtained** Pokémon Emerald (USA) ROM when prompted.
-   The path is cached next to the exe for future launches.
-4. Press **Play** in the shared launcher.
-
-## Android saved games
-
-Use **Saved game** on the launch screen to import or export a raw `.sav` file
-with Android's file picker. Quit the game to return to that screen. If setup
-is normally skipped, press and hold the app icon and choose **Saved game**
-on launchers that support app shortcuts.
-
-Import accepts a 128 KiB Emerald native save and keeps the previous save as
-an exportable backup. Execution save states are separate. Save transfers stay
-locked while the game is running, including while it is backgrounded.
-
-**Mods → Gameplay Diagnostics → Record Gameplay** controls the bounded local
-troubleshooting recorder. It starts enabled and remembers your choice
-independently of adaptive widescreen.
-
-## Multiplayer: Link Cable and Wireless Adapter
-
-EmeraldRecomp supports **two-player Emerald ↔ Emerald netplay** with a virtual
-**Link Cable** or **Wireless Adapter**. Each peer simulates both GBAs and the
-local link hardware; `recomp-net` exchanges controller inputs using delay-sync
-or rollback. LAN / Direct IP and Internet lobbies use the same simulation.
-
-1. Use matching builds and the supported Emerald USA ROM on both machines.
-2. Open **Netplay**, create or join a lobby, and use a separate trainer save
-   for each player.
-3. The host selects **Lobby Settings → Connection type**: **Link Cable**
-   (default) or **Wireless Adapter**. All players inherit the host's choice.
-4. Start the session, then use the corresponding upstairs Pokémon Center
-   desk. Wireless Adapter enables the **Union Room**; the original game's
-   progression and party requirements still apply.
-
-Cable multiplayer has been play-tested. Wireless currently has validated Union
-Room entry, mutual discovery and contact, deterministic replay, and input
-netplay under simulated latency/jitter. Full wireless trades/battles and all
-RFU recovery behavior have not yet been qualified. See the engine's
-[wireless validation and limits](https://github.com/mstan/gbarecomp/blob/main/docs/WIRELESS.md).
-
-**v0.1.1** binaries include experimental Wireless Adapter Union Room support;
-**v0.1.0** contains cable support only. Merging source does not replace old
-release downloads. FireRed/LeafGreen/Ruby/Sapphire cross-version linking,
-larger lobbies and Single-Pak multiboot are future work.
+Quitting the game takes you back to the Kobo home screen. If something goes wrong, the log is in `.adds/emerald/emerald.log`.
 
 ## Controls
 
-| GBA button | Keyboard      |
-|------------|---------------|
-| D-Pad      | Arrow keys    |
-| A          | X             |
-| B          | Z             |
-| L / R      | C / V         |
-| Start      | Enter         |
-| Select     | Right Shift   |
+| Portrait | |
+|---|---|
+| Top half | the game (taps go to the game's own touch controls) |
+| Bottom half | d-pad, A, B, L, R, Start, Select |
+| MENU / power button | open the menu |
 
-Save states: **Shift+F1–F9** save to a slot, **F1–F9** load it.
+| Landscape | |
+|---|---|
+| Left side | d-pad, L, Select |
+| Right side | A, B, R, Start, fast forward |
+| MENU / power button | open the menu |
 
-## Native execution
+## Settings
 
-Current source uses the shared engine's native default for BIOS services,
-graphics, audio and translated game code. Unsupported required BIOS services
-are reported rather than treated as successful no-ops. Native save files and
-the title's RTC support remain part of the shared runtime contract.
+Everything is in the in-game menu and saved to `.adds/emerald/kobo.ini`.
 
-## Building from source
+| Setting | |
+|---|---|
+| `color` | on, or off for grayscale |
+| `orientation` | portrait, landscape, landscape_flipped |
+| `refresh` | fast, balanced, quality |
+| `fps` | screen updates per second (4 to 30) |
+| `full_every` | full flash after this many updates, 0 for never |
+| `saturation` / `contrast` | colour boost in % |
+| `touch_flip_landscape` | turn on if taps land mirrored when sideways |
 
-Initialize the pinned engine, front end and their nested dependencies:
+## Mods
 
-```sh
-git clone --recurse-submodules https://github.com/mstan/EmeraldRecomp.git
-cd EmeraldRecomp
-```
+Mods live in `.adds/emerald/mods`, the same format as desktop EmeraldRecomp. Open
+**Menu → Mods** to turn them on and off, then **Save & restart**.
 
-Use Python 3.11+, CMake, Ninja, a C++20 compiler and SDL2/OpenGL development
-libraries. Windows builds use the MSYS2 MinGW64 toolchain. The engine's shared
-entry point validates the original inputs and pins, then generates guest code
-inside the build tree and builds the title:
+## Building
 
-```sh
-python gbarecomp/tools/consumer_build.py --project-root . --rom <original.gba> --bios <gba_bios.bin> --build-dir build --profile quick --jobs 2
-```
-
-Supply the supported original ROM listed in `baserom.md` or the title config.
-The original file remains unchanged. The engine selects its native execution
-and rendering paths by default; LLE is a separate named engine build.
-
-To create a distributable from the default branch, use the shared release
-build and packager:
+You need Linux or WSL, [koxtoolchain](https://github.com/koreader/koxtoolchain) (`kobov4`), cmake, ninja, python3 and g++.
 
 ```sh
-python gbarecomp/tools/consumer_build.py --project-root . --rom <original.gba> --bios <gba_bios.bin> --build-dir build-release --profile release --package --jobs 2
+git submodule update --init --recursive
+kobo/build.sh /path/to/emerald.gba
 ```
 
-Packaging checks the release profile and stages the shared runtime, front end,
-licenses and title-owned data described by `release.json`. Original inputs,
-ROM-derived source, saves, caches and local paths stay out of the package.
+That gives you `build-kobo/EmeraldRecomp-kobo.zip`. The ROM is only used to generate code and never ends up in the zip.
 
-## License
+GitHub Actions builds it too. Add a secret named `EMERALD_ROM_URL` that links to your ROM, then run the **kobo** workflow.
 
-For this project's code covered by the [PolyForm Noncommercial License](LICENSE),
-[PERMISSIONS.md](PERMISSIONS.md) grants standing permission for voluntary
-donations, sponsorships, and advertising revenue, including support for broader
-development initiatives. Payment must not buy access to the software, games
-built with it, or their updates, features, or game content, including early access.
+## Not tested yet
 
-Matthew Stanley has authority from the relevant copyright holders to grant
-these permissions for the project's PolyForm-covered code. Third-party
-components and code explicitly licensed under other terms retain those terms.
+Nobody has run it on a real Kobo yet. Touch might land in the wrong place at first: try the
+`touch_*` settings in `kobo.ini`.
 
-PolyForm Noncommercial 1.0.0 — see [`LICENSE`](LICENSE). Third-party
-components retain their own licenses.
+## Credits
 
-## Legal
-
-This project contains **no copyrighted ROM data, no Nintendo BIOS, and no decomp
-source** — only original recompiler/runtime code and symbol metadata. **You must
-supply your own legally-dumped ROM** (and BIOS, where the runtime requires one).
-Pokémon and Emerald are trademarks of Nintendo / Game Freak / The Pokémon Company;
-this project is an unaffiliated, non-commercial preservation and research effort.
-
----
-
-<p align="center">
-  <sub><b>R.A.I.D. — Retro AI Development</b> · a Discord for AI-assisted retro reverse-engineering, decomp &amp; recomp</sub>
-</p>
-
-<p align="center">
-  <a href="https://discord.gg/Ad9BwSzctP"><img src=".github/raid-discord.png" alt="Join the Retro AI Development (R.A.I.D.) Discord" width="200"></a>
-</p>
+[mstan](https://github.com/mstan) for EmeraldRecomp and gbarecomp, [NiLuJe](https://github.com/NiLuJe) for FBInk,
+[pgaskin](https://github.com/pgaskin) for NickelMenu, and [pret](https://github.com/pret/pokeemerald) for the decomp.
