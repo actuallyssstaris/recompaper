@@ -45,11 +45,24 @@ if [ ! -f "$OUT/FBInk/Release/static/libfbink.a" ]; then
         KOBO=true static -j "$JOBS"
 fi
 
+echo "== 2b/4 zlib (static, Kobo)"
+ZLIB_VER=1.3.1
+if [ ! -f "$OUT/zlib/lib/libz.a" ]; then
+    rm -rf "$OUT/zlib-src"; mkdir -p "$OUT/zlib-src"
+    curl -fsSL "https://github.com/madler/zlib/releases/download/v$ZLIB_VER/zlib-$ZLIB_VER.tar.gz" \
+        | tar -xz -C "$OUT/zlib-src" --strip-components=1
+    (cd "$OUT/zlib-src" && CC="$TC/bin/$TRIPLE-gcc" AR="$TC/bin/$TRIPLE-ar" \
+        RANLIB="$TC/bin/$TRIPLE-ranlib" CFLAGS="-O2 -fPIC -march=armv7-a -mfpu=neon -mfloat-abi=hard" \
+        ./configure --static --prefix="$OUT/zlib" >/dev/null && make -j "$JOBS" >/dev/null && make install >/dev/null)
+fi
+
 echo "== 3/4 cross build"
 cmake -S "$ROOT" -B "$OUT/arm" -G Ninja \
       -DCMAKE_TOOLCHAIN_FILE="$ROOT/kobo/toolchain-kobo.cmake" -DKOBO_TC_PREFIX="$TC" -DKOBO_TRIPLE="$TRIPLE" \
       -DCMAKE_BUILD_TYPE=Release -DGBARECOMP_BUILD_PROFILE=release \
       -DGBARECOMP_KOBO_HOST=ON -DFBINK_ROOT="$OUT/FBInk" \
+      -DZLIB_ROOT="$OUT/zlib" -DZLIB_USE_STATIC_LIBS=ON \
+      -DZLIB_LIBRARY="$OUT/zlib/lib/libz.a" -DZLIB_INCLUDE_DIR="$OUT/zlib/include" \
       -DGBARECOMP_ROM="$ROM" \
       -DGBARECOMP_RECOMPILER="$OUT/host-tools/gba_recompile" \
       -DGBARECOMP_BUILD_JOBS="$JOBS"
