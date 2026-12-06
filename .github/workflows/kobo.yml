@@ -61,7 +61,8 @@ jobs:
           echo "f3ae088181bf583e55daf962a92bb46f4f1d07b7  $RUNNER_TEMP/rom/emerald.gba" | sha1sum -c --quiet \
             || { echo "::error::ROM sha1 mismatch: need Pokemon Emerald (USA)"; exit 1; }
 
-      - uses: actions/cache@v4
+      # Restore and save apart, so a failed build still keeps what it compiled.
+      - uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}/ccache
           key: ccache-kobo-${{ github.sha }}
@@ -86,6 +87,12 @@ jobs:
           bash kobo/build.sh "$RUNNER_TEMP/rom/emerald.gba"
           rm -rf "$RUNNER_TEMP/rom"
           ccache -s | head -8
+
+      - uses: actions/cache/save@v4
+        if: always()
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: ccache-kobo-${{ github.sha }}-${{ github.run_attempt }}
 
       - uses: actions/upload-artifact@v4
         with:
