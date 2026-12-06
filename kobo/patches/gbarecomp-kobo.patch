@@ -1,5 +1,5 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 1a3adac..dbfc437 100644
+index 1a3adac..c848701 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -208,7 +208,7 @@ option(GBA_COSIM
@@ -19,7 +19,7 @@ index 1a3adac..dbfc437 100644
  if(EMSCRIPTEN AND NOT GBARECOMP_WEB_HOST)
      message(FATAL_ERROR
          "Emscripten builds require -DGBARECOMP_WEB_HOST=ON; use "
-@@ -602,7 +603,19 @@ endif()
+@@ -602,7 +603,25 @@ endif()
  if(EMSCRIPTEN AND GBARECOMP_RUNTIME_UI_ROOT)
      message(FATAL_ERROR "The SDL_Renderer2 runtime UI is unavailable on wasm; use the HTML host controls")
  endif()
@@ -34,7 +34,13 @@ index 1a3adac..dbfc437 100644
 +    endif()
 +    target_include_directories(gbarecomp_runtime PRIVATE "${FBINK_ROOT}")
 +    find_library(FBINK_LIBRARY NAMES fbink PATHS "${FBINK_ROOT}/Release/static" "${FBINK_ROOT}/Release" "${FBINK_ROOT}" NO_DEFAULT_PATH REQUIRED)
-+    target_link_libraries(gbarecomp_runtime PUBLIC "${FBINK_LIBRARY}" m dl pthread)
++    # FBInk's Kobo build also needs libi2c from its i2c-tools submodule.
++    file(GLOB_RECURSE _fbink_i2c "${FBINK_ROOT}/*libi2c.a")
++    if(NOT _fbink_i2c)
++        message(FATAL_ERROR "libi2c.a not found under ${FBINK_ROOT}")
++    endif()
++    list(GET _fbink_i2c 0 _fbink_i2c)
++    target_link_libraries(gbarecomp_runtime PUBLIC "${FBINK_LIBRARY}" "${_fbink_i2c}" m dl pthread)
 +    message(STATUS "gbarecomp: host_backend=kobo (FBInk ${FBINK_LIBRARY})")
 +elseif(GBARECOMP_WEB_HOST)
      target_sources(gbarecomp_runtime PRIVATE src/runtime/host_window_web.cpp)
