@@ -3,7 +3,13 @@ name: Kobo build
 on:
   push:
     branches: [main]
+    paths-ignore: ['**.md', 'docs/**']
   workflow_dispatch:
+
+# A new push cancels the build still running for the old one.
+concurrency:
+  group: kobo-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -57,17 +63,29 @@ jobs:
 
       - uses: actions/cache@v4
         with:
-          path: ~/.cache/ccache
+          path: ${{ runner.temp }}/ccache
           key: ccache-kobo-${{ github.sha }}
           restore-keys: ccache-kobo-
 
+      # FBInk and zlib only change when build.sh changes.
+      - uses: actions/cache@v4
+        with:
+          path: |
+            build-kobo/FBInk
+            build-kobo/zlib
+          key: kobo-deps-${{ hashFiles('kobo/build.sh') }}
+
       - name: Build
         env:
-          CCACHE_DIR: ~/.cache/ccache
+          CCACHE_DIR: ${{ runner.temp }}/ccache
+          CCACHE_MAXSIZE: 4G
+          CCACHE_COMPILERCHECK: content
+          CCACHE_SLOPPINESS: time_macros,include_file_mtime,include_file_ctime
         run: |
           export JOBS=$(nproc)
           bash kobo/build.sh "$RUNNER_TEMP/rom/emerald.gba"
           rm -rf "$RUNNER_TEMP/rom"
+          ccache -s | head -8
 
       - uses: actions/upload-artifact@v4
         with:

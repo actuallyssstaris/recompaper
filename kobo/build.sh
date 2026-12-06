@@ -17,7 +17,11 @@ JOBS=${JOBS:-$(nproc)}
 TRIPLE=${KOBO_TRIPLE:-arm-kobov4-linux-gnueabihf}
 TC=${KOBO_TC_PREFIX:-$HOME/x-tools/$TRIPLE}
 export KOBO_TRIPLE=$TRIPLE KOBO_TC_PREFIX=$TC
-FBINK_REV=${FBINK_REV:-bab62e9}  # master 2026-11-26: Clara Colour, GLRC16, touch quirks
+FBINK_REV=${FBINK_REV:-bab62e9}
+# ccache makes rebuilds fast: the generated game code only changes with the ROM
+# or the engine.
+LAUNCH=()
+command -v ccache >/dev/null && LAUNCH=(-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache)
 
 echo "== 0/4 engine patch"
 # gbarecomp is an upstream submodule; the Kobo backend ships as a patch on it.
@@ -30,7 +34,7 @@ else
 fi
 
 echo "== 1/4 host recompiler"
-cmake -S "$ROOT/gbarecomp" -B "$OUT/host-tools" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+cmake -S "$ROOT/gbarecomp" -B "$OUT/host-tools" -G Ninja "${LAUNCH[@]}" -DCMAKE_BUILD_TYPE=Release \
       -DGBARECOMP_BUILD_PROFILE=release -DGBARECOMP_BUILD_ORACLE=OFF
 cmake --build "$OUT/host-tools" --target gba_recompile -j "$JOBS"
 
@@ -57,7 +61,7 @@ if [ ! -f "$OUT/zlib/lib/libz.a" ]; then
 fi
 
 echo "== 3/4 cross build"
-cmake -S "$ROOT" -B "$OUT/arm" -G Ninja \
+cmake -S "$ROOT" -B "$OUT/arm" -G Ninja "${LAUNCH[@]}" \
       -DCMAKE_TOOLCHAIN_FILE="$ROOT/kobo/toolchain-kobo.cmake" -DKOBO_TC_PREFIX="$TC" -DKOBO_TRIPLE="$TRIPLE" \
       -DCMAKE_BUILD_TYPE=Release -DGBARECOMP_BUILD_PROFILE=release \
       -DGBARECOMP_KOBO_HOST=ON -DFBINK_ROOT="$OUT/FBInk" \
@@ -78,6 +82,10 @@ cp "$OUT/arm/EmeraldRecomp" "$PKG/"
 cp -r "$ROOT/mods/preloaded" "$PKG/mods"
 cp "$ROOT/kobo/packaging/state.toml" "$PKG/mods/state.toml"
 cp "$ROOT/kobo/packaging/emerald.sh" "$ROOT/kobo/packaging/kobo.ini" "$PKG/"
+mkdir -p "$PKG/fonts"
+cp "$ROOT/recomp-ui/assets/common/fonts/LatoLatin-Regular.ttf" "$PKG/fonts/Lato-Regular.ttf"
+cp "$ROOT/recomp-ui/assets/common/fonts/LatoLatin-Bold.ttf" "$PKG/fonts/Lato-Bold.ttf"
+cp "$ROOT/recomp-ui/assets/common/fonts/NOTICE.md" "$PKG/fonts/"
 cp "$ROOT/kobo/packaging/nickelmenu" "$OUT/package/.adds/nm/emerald"
 cp "$ROOT/README.md" "$ROOT/LICENSE" "$ROOT/PERMISSIONS.md" "$PKG/"
 chmod +x "$PKG/emerald.sh" "$PKG/EmeraldRecomp"

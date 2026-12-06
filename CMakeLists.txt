@@ -6,9 +6,9 @@ if(ANDROID)
     set(_target main)
     set(_netplay)
 elseif(GBARECOMP_KOBO_HOST)
-    # Kobo: no network play (Nickel owns Wi-Fi), single binary.
+    # Kobo: link play over Wi-Fi, started from the in-game menu.
     set(_target EmeraldRecomp)
-    set(_netplay)
+    set(_netplay NETPLAY)
 else()
     set(_target EmeraldRecomp)
     set(_netplay NETPLAY)

@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="docs/logo.png" width="160">
+
 # recompaper
 
 **Pokémon Emerald on a Kobo e-reader, running natively.**
@@ -36,10 +38,10 @@ can't keep up, and only the part of the screen that changed gets redrawn.
 <td width="50%" valign="top">
 
 **Around it**
-- touch pad with a d-pad, A, B, L, R, Start and Select
-- menu on the power button
-- save and load states
-- turn mods on and off from the menu
+- sound through Bluetooth headphones or a speaker
+- link play with a friend's Kobo over Wi-Fi
+- 9 save slots, cheats and mods, all from the menu
+- menu on the power button, green on colour screens
 
 </td>
 </tr>
@@ -81,6 +83,22 @@ Everything is in the in-game menu and saved to `.adds/emerald/kobo.ini`.
 | `full_every` | full flash after this many updates, 0 for never |
 | `saturation` / `contrast` | colour boost in % |
 | `touch_flip_landscape` | turn on if taps land mirrored when sideways |
+| `sound` / `volume` | Bluetooth sound on or off, volume in % |
+
+## Sound
+
+Kobos have no speaker. Pair headphones or a speaker in the Kobo's own Bluetooth settings first, then
+turn on **Menu → Sound**. It uses the same audio route as the Kobo audiobook player.
+
+## Link play
+
+Both Kobos on the same Wi-Fi. One picks **Menu → Link play → Host a game** and gets a 10-letter code.
+The other picks **Join with a code**, or **Find games nearby**. Mods and cheats are off while linked.
+
+## Cheats
+
+**Menu → Cheats → Add a code** and type a CodeBreaker code (12 digits). Codes are saved in
+`.adds/emerald/cheats.txt`, so you can also write them there.
 
 ## Mods
 
@@ -103,7 +121,7 @@ GitHub Actions builds it too. Add a secret named `EMERALD_ROM_URL` that links to
 ## Not tested yet
 
 Nobody has run it on a real Kobo yet. Touch might land in the wrong place at first: try the
-`touch_*` settings in `kobo.ini`.
+`touch_*` settings in `kobo.ini`. Bluetooth sound and link play are untested too.
 
 ## Credits
 

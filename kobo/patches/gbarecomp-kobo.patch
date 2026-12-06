@@ -1,5 +1,5 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 1a3adac..f5b7b3f 100644
+index 1a3adac..dbfc437 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -208,7 +208,7 @@ option(GBA_COSIM
@@ -19,21 +19,22 @@ index 1a3adac..f5b7b3f 100644
  if(EMSCRIPTEN AND NOT GBARECOMP_WEB_HOST)
      message(FATAL_ERROR
          "Emscripten builds require -DGBARECOMP_WEB_HOST=ON; use "
-@@ -602,7 +603,18 @@ endif()
+@@ -602,7 +603,19 @@ endif()
  if(EMSCRIPTEN AND GBARECOMP_RUNTIME_UI_ROOT)
      message(FATAL_ERROR "The SDL_Renderer2 runtime UI is unavailable on wasm; use the HTML host controls")
  endif()
 -if(GBARECOMP_WEB_HOST)
 +if(GBARECOMP_KOBO_HOST)
-+    # Kobo e-reader backend: FBInk + evdev, no SDL (see ../kobo/README.md).
-+    target_sources(gbarecomp_runtime PRIVATE src/runtime/host_window_kobo.cpp)
++    # Kobo e-reader backend: FBInk + evdev, sound over Bluetooth, no SDL.
++    target_sources(gbarecomp_runtime PRIVATE src/runtime/host_window_kobo.cpp
++        src/runtime/kobo_audio.cpp src/runtime/kobo_net.cpp)
 +    target_compile_definitions(gbarecomp_runtime PUBLIC GBARECOMP_KOBO_HOST=1)
 +    if(NOT FBINK_ROOT)
 +        message(FATAL_ERROR "GBARECOMP_KOBO_HOST needs -DFBINK_ROOT=<built FBInk tree with libfbink.a>")
 +    endif()
 +    target_include_directories(gbarecomp_runtime PRIVATE "${FBINK_ROOT}")
 +    find_library(FBINK_LIBRARY NAMES fbink PATHS "${FBINK_ROOT}/Release/static" "${FBINK_ROOT}/Release" "${FBINK_ROOT}" NO_DEFAULT_PATH REQUIRED)
-+    target_link_libraries(gbarecomp_runtime PUBLIC "${FBINK_LIBRARY}" m)
++    target_link_libraries(gbarecomp_runtime PUBLIC "${FBINK_LIBRARY}" m dl pthread)
 +    message(STATUS "gbarecomp: host_backend=kobo (FBInk ${FBINK_LIBRARY})")
 +elseif(GBARECOMP_WEB_HOST)
      target_sources(gbarecomp_runtime PRIVATE src/runtime/host_window_web.cpp)
@@ -144,34 +145,19 @@ index 0000000..bac1dc9
 +}
 diff --git a/src/runtime/host_window_kobo.cpp b/src/runtime/host_window_kobo.cpp
 new file mode 100644
-index 0000000..184eea6
+index 0000000..605b87d
 --- /dev/null
 +++ b/src/runtime/host_window_kobo.cpp
-@@ -0,0 +1,1122 @@
-+// host_window_kobo.cpp — HostWindow for Kobo e-readers (Clara Colour first).
-+//
-+// Built with -DGBARECOMP_KOBO_HOST=ON. No SDL: the panel goes through FBInk
-+// (fbink_print_raw_data + fbink_refresh), input comes straight from evdev, and
-+// audio is discarded (Kobo devices have no speaker).
-+//
-+// Everything a player may want to change lives in <exe dir>/kobo.ini and in the
-+// in-game menu (tap MENU or press the power button):
-+//   color        on/off      Kaleido colour, or grayscale (works on B/W Kobos)
-+//   orientation  portrait | landscape | landscape_flipped
-+//   refresh      fast | balanced | quality   (waveform choice)
-+//   dither       on/off      ordered dither (grayscale) / HW dither (colour)
-+//   scale        integer | fit
-+//   fps          panel refreshes per second cap (2..30)
-+//   full_every   flashing cleanup after N partial refreshes (0 = never)
-+//   saturation, contrast   colour boost for the washed-out Kaleido layer (%)
-+//   touch_swap / touch_mirror_x / touch_mirror_y / touch_flip_landscape
-+//                overrides for panels whose touch layer FBInk mis-describes
-+// The Mods page edits <exe dir>/mods/state.toml (the same file the desktop
-+// launcher writes) and restarts the game so the mod runtime picks it up.
+@@ -0,0 +1,1600 @@
++// Kobo host. Built with -DGBARECOMP_KOBO_HOST=ON.
++// Screen through FBInk, touch and buttons from evdev, sound through ALSA
++// (Bluetooth), settings in kobo.ini next to the exe.
 +#include "host_window.h"
 +#include "host_overlay.h"
 +#include "presentation_layout.h"
 +#include "touch_input.h"
++#include "kobo_audio.h"
++#include "kobo_net.h"
 +
 +extern "C" {
 +#include <fbink.h>
@@ -185,6 +171,7 @@ index 0000000..184eea6
 +#include <cstdio>
 +#include <cstdlib>
 +#include <cstring>
++#include <ctime>
 +#include <filesystem>
 +#include <fstream>
 +#include <map>
@@ -197,6 +184,7 @@ index 0000000..184eea6
 +#include <fcntl.h>
 +#include <linux/input.h>
 +#include <sys/ioctl.h>
++#include <sys/stat.h>
 +#include <unistd.h>
 +
 +namespace fs = std::filesystem;
@@ -221,6 +209,9 @@ index 0000000..184eea6
 +    int touch_swap = -1, touch_mirror_x = -1, touch_mirror_y = -1;  // -1 = FBInk
 +    bool touch_flip_landscape = false;
 +    bool show_fps = false;
++    bool sound = false;
++    std::string sound_device = "auto";
++    int volume = 80;
 +};
 +
 +std::string trim(std::string s) {
@@ -268,6 +259,9 @@ index 0000000..184eea6
 +        else if (k == "touch_mirror_y") s.touch_mirror_y = n ? 1 : 0;
 +        else if (k == "touch_flip_landscape") s.touch_flip_landscape = truthy(v);
 +        else if (k == "show_fps") s.show_fps = truthy(v);
++        else if (k == "sound") s.sound = truthy(v);
++        else if (k == "sound_device") s.sound_device = v.empty() ? "auto" : v;
++        else if (k == "volume") s.volume = std::clamp(n, 0, 100);
 +    }
 +}
 +
@@ -276,7 +270,7 @@ index 0000000..184eea6
 +    {
 +        std::ofstream f(tmp, std::ios::trunc);
 +        if (!f) return;
-+        f << "# EmeraldRecomp Kobo settings (also editable from the in-game MENU)\n"
++        f << "# recompaper settings, also in the in-game menu\n"
 +          << "color = " << (s.color ? "on" : "off") << "\n"
 +          << "orientation = " << orientation_name(s.orientation) << "\n"
 +          << "refresh = " << refresh_name(s.refresh) << "\n"
@@ -286,7 +280,10 @@ index 0000000..184eea6
 +          << "full_every = " << s.full_every << "\n"
 +          << "saturation = " << s.saturation << "\n"
 +          << "contrast = " << s.contrast << "\n"
-+          << "show_fps = " << (s.show_fps ? "on" : "off") << "\n";
++          << "show_fps = " << (s.show_fps ? "on" : "off") << "\n"
++          << "sound = " << (s.sound ? "on" : "off") << "\n"
++          << "sound_device = " << s.sound_device << "\n"
++          << "volume = " << s.volume << "\n";
 +        if (s.touch_swap >= 0) f << "touch_swap = " << s.touch_swap << "\n";
 +        if (s.touch_mirror_x >= 0) f << "touch_mirror_x = " << s.touch_mirror_x << "\n";
 +        if (s.touch_mirror_y >= 0) f << "touch_mirror_y = " << s.touch_mirror_y << "\n";
@@ -495,6 +492,14 @@ index 0000000..184eea6
 +    // Pending events produced by the menu.
 +    int save_slot = 0, load_slot = 0;
 +    int frames = 0; std::chrono::steady_clock::time_point fps_t0{}; float measured_fps = 0;
++    // Sound, link play, fonts.
++    kobo::Audio audio;
++    kobo::Beacon beacon;
++    std::string rom;                  // --rom from our command line
++    bool netplay = false;             // started with --netplay-*
++    int net_seat = -1; unsigned net_session = 0;
++    std::string net_device = "cable";
++    bool fonts = false;
 +};
 +
 +Backend* B(void* p) { return static_cast<Backend*>(p); }
@@ -936,65 +941,227 @@ index 0000000..184eea6
 +}
 +
 +// ---------------------------------------------------------------- menu
-+struct MenuItem { std::string label; int id; };
++// Black and white on B/W Kobos. On colour Kobos (with Colour on) the bars,
++// values and buttons get an emerald green accent.
++struct MenuItem { std::string label; int id; std::string value = {}; };
 +
-+// Draws a full-screen list; returns the tapped item id, or -1 for back.
-+int run_list(Backend& b, const std::string& title, const std::vector<MenuItem>& items) {
++bool tinted(const Backend& b) { return b.color_panel && b.s.color; }
++constexpr uint8_t kAccent[3] = {0x14, 0x8F, 0x5C};   // emerald
++
++// Accent fill: green on colour screens, black otherwise.
++void fill_accent(Backend& b, int x, int y, int w, int h) {
++    if (w <= 0 || h <= 0) return;
++    if (!tinted(b)) { fill(b, x, y, w, h, 0x00); return; }
++    FBInkRect r{uint16_t(std::max(0, x)), uint16_t(std::max(0, y)), uint16_t(w), uint16_t(h)};
++    fbink_fill_rect_rgba(b.fbfd, &b.cfg, &r, true, kAccent[0], kAccent[1], kAccent[2], 0xFF);
++}
++uint32_t menu_wfm(const Backend& b) { return tinted(b) ? WFM_GCC16 : WFM_GC16; }
++
++// Text size. Rows are 3x this, so ~11 rows fit in landscape, ~12 in portrait.
++int ui_px(const Backend& b) { return std::max(22, std::min(b.view_w / 26, b.view_h / 36)); }
++
++// Text at (x, y). Lato when the fonts are there, FBInk's bitmap font if not.
++// Returns the text width.
++int text(Backend& b, int x, int y, const std::string& s, int px, bool bold = false,
++         bool white = false, bool measure = false, bool accent = false) {
++    if (s.empty()) return 0;
++    if (b.fonts) {
++        FBInkOTConfig ot{};
++        ot.margins.top = short(y); ot.margins.left = short(x);
++        ot.size_px = uint16_t(px);
++        ot.style = bold ? FNT_BOLD : FNT_REGULAR;
++        ot.compute_only = measure;
++        FBInkConfig c = b.cfg;
++        c.no_refresh = true; c.is_bgless = true;
++        if (white) fbink_set_fg_pen_gray(0xFF, false, true);
++        else if (accent && tinted(b)) fbink_set_fg_pen_rgba(kAccent[0], kAccent[1], kAccent[2], 0xFF, false, true);
++        FBInkOTFit fit{};
++        fbink_print_ot(b.fbfd, s.c_str(), &ot, &c, &fit);
++        if (white || accent) fbink_set_fg_pen_gray(0x00, false, true);
++        return fit.bbox.width;
++    }
++    const int mult = std::max(2, px / 10);
++    if (!measure) print_at(b, x, y + (px - 8 * mult) / 2, s.c_str(), mult, white);
++    return int(s.size()) * 8 * mult;
++}
++int text_w(Backend& b, const std::string& s, int px, bool bold = false) {
++    return text(b, 0, 0, s, px, bold, false, true);
++}
++
++std::string read_line(const char* path) {
++    std::ifstream f(path);
++    std::string s;
++    std::getline(f, s);
++    return trim(s);
++}
++
++// Battery % and clock for the top bar.
++std::string status_text() {
++    std::string bat;
++    for (const char* p : {"/sys/class/power_supply/battery/capacity",
++                          "/sys/class/power_supply/mc13892_bat/capacity",
++                          "/sys/class/power_supply/bd71827_bat/capacity"}) {
++        bat = read_line(p);
++        if (!bat.empty()) break;
++    }
++    const std::time_t t = std::time(nullptr);
++    char clock[8];
++    std::strftime(clock, sizeof clock, "%H:%M", std::localtime(&t));
++    return (bat.empty() ? std::string() : bat + "%   ") + clock;
++}
++
++// Black bar with the page title. Returns its height.
++int draw_header(Backend& b, const std::string& title, bool back) {
++    const int px = ui_px(b), h = px * 3;
++    fill_accent(b, 0, 0, b.view_w, h);
++    const int pad = px;
++    int x = pad;
++    if (back) x += text(b, pad, (h - px) / 2, "<", px + 4, true, true) + pad;
++    text(b, x, (h - px - 4) / 2, title, px + 4, true, true);
++    const std::string st = status_text();
++    text(b, b.view_w - pad - text_w(b, st, px - 4), (h - px + 4) / 2, st, px - 4, false, true);
++    return h;
++}
++
++// Full-screen list. Returns the tapped item id, or -1 for back.
++// Items with id < 0 are plain text rows.
++int run_list(Backend& b, const std::string& title, const std::vector<MenuItem>& items,
++             bool back = true, const std::string& footer = {}) {
 +    FBInkConfig c = b.cfg;
 +    fbink_cls(b.fbfd, &c, nullptr, false);
-+    const int mult = std::max(2, std::min(b.view_w, b.view_h) / 340);
-+    const int row_h = 8 * mult * 2 + 8 * mult;
-+    const int margin = 8 * mult * 2;
-+    print_at(b, margin, margin, title.c_str(), mult + 1);
-+    const int list_top = margin * 2 + 8 * (mult + 1);
-+    for (size_t i = 0; i < items.size(); ++i) {
-+        const int y = list_top + int(i) * row_h;
-+        fill(b, margin, y + row_h - 3, b.view_w - margin * 2, 2, 0x80);
-+        print_at(b, margin, y + (row_h - 8 * mult) / 2, items[i].label.c_str(), mult);
++    const int px = ui_px(b), pad = px;
++    const int top = draw_header(b, title, back);
++    const int row_h = px * 3;
++    const int max_rows = std::max(1, (b.view_h - top - (footer.empty() ? 0 : row_h)) / row_h);
++    const int rows = std::min<int>(int(items.size()), max_rows);
++    for (int i = 0; i < rows; ++i) {
++        const auto& it = items[size_t(i)];
++        const int y = top + i * row_h;
++        const bool info = it.id < 0;
++        text(b, pad, y + (row_h - px) / 2, it.label, px);
++        if (!it.value.empty())
++            text(b, b.view_w - pad - text_w(b, it.value, px, true), y + (row_h - px) / 2, it.value, px,
++                 true, false, false, true);
++        if (info) fill(b, 0, y, 6, row_h, 0x80);
++        else if (tinted(b)) fill_accent(b, 0, y + row_h / 4, 6, row_h / 2);
++        fill(b, pad, y + row_h - 1, b.view_w - pad * 2, 1, 0xA0);
 +    }
-+    refresh_rect(b, 0, 0, b.view_w, b.view_h, WFM_GC16, true);
++    if (!footer.empty())
++        text(b, pad, b.view_h - row_h + (row_h - px) / 2, footer, px - 6);
++    refresh_rect(b, 0, 0, b.view_w, b.view_h, menu_wfm(b), true);
 +    for (;;) {
 +        int x, y;
-+        if (!wait_tap(b, x, y)) return -1;
-+        if (x < 0) return -1;
-+        const int idx = (y - list_top) / row_h;
-+        if (y >= list_top && idx >= 0 && idx < int(items.size())) {
-+            const int ry = list_top + idx * row_h;
-+            fill(b, margin, ry, b.view_w - margin * 2, row_h - 4, 0x00);
-+            refresh_rect(b, margin, ry, b.view_w - margin * 2, row_h - 4, WFM_DU, false);
-+            return items[idx].id;
-+        }
++        if (!wait_tap(b, x, y) || x < 0) return -1;
++        if (back && y < top && x < b.view_w / 3) return -1;
++        if (y < top) continue;
++        const int idx = (y - top) / row_h;
++        if (idx < 0 || idx >= rows || items[size_t(idx)].id < 0) continue;
++        const int ry = top + idx * row_h;
++        fill_accent(b, 0, ry, b.view_w, row_h - 1);   // flash the row
++        refresh_rect(b, 0, ry, b.view_w, row_h, WFM_DU, false);
++        return items[size_t(idx)].id;
 +    }
 +}
 +
-+std::string on_off(bool v) { return v ? "ON" : "OFF"; }
++// Message with no buttons, for "please wait" screens.
++void show_wait(Backend& b, const std::string& title, const std::string& line) {
++    FBInkConfig c = b.cfg;
++    fbink_cls(b.fbfd, &c, nullptr, false);
++    const int px = ui_px(b);
++    const int top = draw_header(b, title, false);
++    text(b, px, top + px, line, px);
++    refresh_rect(b, 0, 0, b.view_w, b.view_h, menu_wfm(b), false);
++}
 +
-+void mods_menu(Backend& b, bool& restart) {
++// Short message with an OK button.
++void show_note(Backend& b, const std::string& title, const std::vector<std::string>& lines) {
++    std::vector<MenuItem> items;
++    for (auto& l : lines) items.push_back({l, -1});
++    items.push_back({"OK", 1});
++    run_list(b, title, items);
++}
++
++// On-screen keypad. Returns the typed text, or "" on back.
++std::string run_keypad(Backend& b, const std::string& title, const std::string& keys,
++                       size_t max_len, const std::string& hint) {
++    std::string typed;
++    const int px = ui_px(b), pad = px;
++    const int cols = keys.size() > 16 ? 8 : 4;
++    const int nkeys = int(keys.size()) + 2;   // + delete, OK
++    const int krows = (nkeys + cols - 1) / cols;
++    FBInkConfig c = b.cfg;
++    fbink_cls(b.fbfd, &c, nullptr, false);
++    const int top = draw_header(b, title, true);
++    const int box_y = top + pad, box_h = px * 3;
++    const int grid_y = box_y + box_h + pad * 2;
++    const int kw = (b.view_w - pad * 2) / cols;
++    const int kh = std::min(px * 4, (b.view_h - grid_y - pad) / std::max(1, krows));
++    auto key_label = [&](int i) -> std::string {
++        if (i < int(keys.size())) return std::string(1, keys[size_t(i)]);
++        return i == int(keys.size()) ? "Del" : "OK";
++    };
++    for (int i = 0; i < nkeys; ++i) {
++        const int kx = pad + (i % cols) * kw, ky = grid_y + (i / cols) * kh;
++        const bool ok = i == nkeys - 1;
++        if (ok) fill_accent(b, kx + 4, ky + 4, kw - 8, kh - 8);
++        else { fill(b, kx + 4, ky + 4, kw - 8, kh - 8, 0x00); fill(b, kx + 6, ky + 6, kw - 12, kh - 12, 0xFF); }
++        const std::string l = key_label(i);
++        text(b, kx + (kw - text_w(b, l, px, true)) / 2, ky + (kh - px) / 2, l, px, true, ok);
++    }
++    text(b, pad, grid_y - pad - px / 2 - 4, hint, px - 8);
++    refresh_rect(b, 0, 0, b.view_w, b.view_h, menu_wfm(b), true);
++    for (;;) {
++        fill_accent(b, pad, box_y, b.view_w - pad * 2, box_h);
++        fill(b, pad + 3, box_y + 3, b.view_w - pad * 2 - 6, box_h - 6, 0xFF);
++        text(b, pad * 2, box_y + (box_h - px - 6) / 2, typed.empty() ? " " : typed, px + 6, true);
++        refresh_rect(b, pad, box_y, b.view_w - pad * 2, box_h, WFM_DU, false);
++        int x, y;
++        if (!wait_tap(b, x, y) || x < 0) return {};
++        if (y < top && x < b.view_w / 3) return {};
++        if (y < grid_y || x < pad) continue;
++        const int i = ((y - grid_y) / kh) * cols + (x - pad) / kw;
++        if ((x - pad) / kw >= cols || i >= nkeys) continue;
++        if (i == nkeys - 1) return typed;
++        if (i == nkeys - 2) { if (!typed.empty()) typed.pop_back(); continue; }
++        if (typed.size() < max_len) typed += keys[size_t(i)];
++    }
++}
++
++std::string on_off(bool v) { return v ? "On" : "Off"; }
++
++void ask_restart(Backend& b, const char* why) {
++    std::ofstream(b.dir / ".restart") << why << "\n";
++    b.quit = true;
++}
++
++// ---- Mods
++void mods_menu(Backend& b) {
 +    const fs::path mods_dir = b.dir / "mods";
 +    std::vector<ModFeature> features = load_mods(mods_dir);
 +    bool dirty = false;
 +    for (;;) {
 +        std::vector<MenuItem> items;
-+        items.push_back({"< Back", 0});
-+        if (features.empty()) items.push_back({"(no mods installed in mods/packages)", -2});
++        int shown = 0;
 +        for (size_t i = 0; i < features.size(); ++i) {
 +            const auto& f = features[i];
-+            items.push_back({"[" + std::string(f.enabled ? "x" : " ") + "] " + f.name, int(1000 + i * 100)});
++            if (f.package_id == "recompaper.cheats") continue;   // on the Cheats page
++            ++shown;
++            items.push_back({f.name, int(1000 + i * 100), on_off(f.enabled)});
 +            for (size_t j = 0; j < f.options.size(); ++j) {
 +                const auto& o = f.options[j];
 +                auto it = f.values.find(o.id);
 +                const std::string cur = it != f.values.end() ? it->second : o.def;
 +                std::string label = cur;
 +                for (auto& ch : o.choices) if (ch.value == cur && !ch.label.empty()) label = ch.label;
-+                items.push_back({"     " + (o.label.empty() ? o.id : o.label) + ": " + label,
-+                                 int(1000 + i * 100 + 1 + j)});
++                items.push_back({"    " + (o.label.empty() ? o.id : o.label), int(1000 + i * 100 + 1 + j), label});
 +            }
 +        }
-+        if (dirty) items.push_back({"Save & restart game", 1});
-+        const int id = run_list(b, "Mods", items);
++        if (!shown) items.push_back({"No mods in mods/packages", -1});
++        if (dirty) items.push_back({"Save and restart", 1});
++        const int id = run_list(b, "Mods", items, true,
++                                b.netplay ? "Mods are off during link play" : "");
 +        if (id <= 0) break;
-+        if (id == 1) { save_mods(mods_dir, features); restart = true; return; }
-+        if (id < 1000) continue;
++        if (id == 1) { save_mods(mods_dir, features); ask_restart(b, "mods"); return; }
 +        const size_t fi = size_t(id - 1000) / 100, oj = size_t(id - 1000) % 100;
 +        if (fi >= features.size()) continue;
 +        auto& f = features[fi];
@@ -1009,37 +1176,288 @@ index 0000000..184eea6
 +        }
 +        dirty = true;
 +    }
-+    if (dirty) save_mods(mods_dir, features);  // takes effect next launch
++    if (dirty) save_mods(mods_dir, features);  // used on the next start
 +}
 +
-+// Returns true when the game must quit (restart is signalled by a marker file).
-+void run_menu(Backend& b) {
-+    TouchHub::instance().cancel_all(touch_clock_ms());
-+    for (auto& c : b.contacts) c.active = false;
-+    b.pad_keys = 0; b.turbo = false;
-+    const Settings before = b.s;
-+    bool restart = false;
++// ---- Cheats
++// Codes the player typed, kept in cheats.txt as "on|name|CODE CODE,CODE CODE".
++// They become a small mod package so the engine's own cheat support runs them.
++struct Cheat { bool on = false; std::string name; std::vector<std::string> codes; };
++
++std::vector<Cheat> load_cheats(const fs::path& file) {
++    std::vector<Cheat> out;
++    std::ifstream f(file);
++    std::string line;
++    while (std::getline(f, line)) {
++        line = trim(line);
++        if (line.empty() || line[0] == '#') continue;
++        std::vector<std::string> parts;
++        std::stringstream ss(line);
++        for (std::string p; std::getline(ss, p, '|');) parts.push_back(trim(p));
++        if (parts.size() < 3) continue;
++        Cheat c;
++        c.on = truthy(parts[0]);
++        c.name = parts[1];
++        std::stringstream cs(parts[2]);
++        for (std::string code; std::getline(cs, code, ',');) if (!trim(code).empty()) c.codes.push_back(trim(code));
++        if (!c.codes.empty()) out.push_back(c);
++    }
++    return out;
++}
++
++void save_cheats(Backend& b, const std::vector<Cheat>& cheats) {
++    {
++        std::ofstream f(b.dir / "cheats.txt", std::ios::trunc);
++        f << "# on|name|codes (CodeBreaker, comma separated)\n";
++        for (auto& c : cheats) {
++            f << (c.on ? "on" : "off") << "|" << c.name << "|";
++            for (size_t i = 0; i < c.codes.size(); ++i) f << (i ? "," : "") << c.codes[i];
++            f << "\n";
++        }
++    }
++    const fs::path pkg = b.dir / "mods/packages/recompaper.cheats/1.0.0";
++    std::error_code ec;
++    fs::remove_all(pkg.parent_path(), ec);
++    fs::create_directories(pkg, ec);
++    {
++        std::ofstream m(pkg / "manifest.toml", std::ios::trunc);
++        m << "format_version = 1\nid = \"recompaper.cheats\"\nversion = \"1.0.0\"\n"
++             "name = \"Cheats\"\nauthor = \"you\"\ndescription = \"Codes typed on the Kobo.\"\n"
++             "license = \"MIT\"\nresolver = \"declarative\"\nsave_compatibility = \"shared\"\n\n"
++             "[[target]]\ngame_id = \"pokemon-emerald-us\"\n"
++             "rom_sha1 = \"f3ae088181bf583e55daf962a92bb46f4f1d07b7\"\n";
++        for (size_t i = 0; i < cheats.size(); ++i) {
++            m << "\n[[feature]]\nid = \"c" << i << "\"\nname = \"" << cheats[i].name
++              << "\"\ngroup = \"Cheats\"\ndefault_enabled = false\n";
++            m << "\n[[cheat]]\nfeature = \"c" << i << "\"\nformat = \"codebreaker\"\ncodes = [";
++            for (size_t j = 0; j < cheats[i].codes.size(); ++j) m << (j ? ", " : "") << "\"" << cheats[i].codes[j] << "\"";
++            m << "]\n";
++        }
++    }
++    // Turn each one on or off in state.toml, keep every other mod as it was.
++    auto features = load_mods(b.dir / "mods");
++    for (auto& f : features)
++        if (f.package_id == "recompaper.cheats") {
++            const size_t i = size_t(std::atoi(f.id.c_str() + 1));
++            f.enabled = i < cheats.size() && cheats[i].on;
++        }
++    save_mods(b.dir / "mods", features);
++}
++
++void cheats_menu(Backend& b) {
++    std::vector<Cheat> cheats = load_cheats(b.dir / "cheats.txt");
++    bool dirty = false;
++    for (;;) {
++        std::vector<MenuItem> items;
++        for (size_t i = 0; i < cheats.size(); ++i)
++            items.push_back({cheats[i].name, int(100 + i), on_off(cheats[i].on)});
++        if (cheats.empty()) items.push_back({"No codes yet", -1});
++        items.push_back({"Add a code", 1});
++        if (dirty) items.push_back({"Save and restart", 2});
++        const int id = run_list(b, "Cheats", items, true,
++                                b.netplay ? "Cheats are off during link play" : "CodeBreaker codes");
++        if (id < 0) break;
++        if (id == 2) { save_cheats(b, cheats); ask_restart(b, "cheats"); return; }
++        if (id == 1) {
++            std::string hex = run_keypad(b, "New code", "0123456789ABCDEF", 12, "12 digits, like 82025840 0044");
++            if (hex.size() != 12) continue;
++            Cheat c;
++            c.on = true;
++            c.name = "Code " + hex.substr(0, 8);
++            c.codes.push_back(hex.substr(0, 8) + " " + hex.substr(8));
++            cheats.push_back(c);
++            dirty = true;
++            continue;
++        }
++        const size_t i = size_t(id - 100);
++        if (i >= cheats.size()) continue;
++        const int what = run_list(b, cheats[i].name, {
++            {cheats[i].on ? "Turn off" : "Turn on", 1},
++            {"Add another line", 2},
++            {"Delete", 3},
++        });
++        if (what == 1) cheats[i].on = !cheats[i].on;
++        else if (what == 2) {
++            std::string hex = run_keypad(b, "Add line", "0123456789ABCDEF", 12, "12 digits");
++            if (hex.size() == 12) cheats[i].codes.push_back(hex.substr(0, 8) + " " + hex.substr(8));
++        } else if (what == 3) cheats.erase(cheats.begin() + long(i));
++        if (what > 0) dirty = true;
++    }
++    if (dirty) save_cheats(b, cheats);
++}
++
++// ---- Save and load
++fs::path state_file(const Backend& b, int slot) {
++    fs::path p = b.rom.empty() ? b.dir / "emerald.gba" : fs::path(b.rom);
++    p.replace_extension(".state" + std::to_string(slot));
++    return p;
++}
++
++std::string file_date(const fs::path& p) {
++    struct stat st{};
++    if (::stat(p.c_str(), &st) != 0) return {};
++    char buf[32];
++    std::strftime(buf, sizeof buf, "%d %b  %H:%M", std::localtime(&st.st_mtime));
++    return buf;
++}
++
++// true = leave the menu (a save or load was queued).
++bool states_menu(Backend& b) {
++    for (;;) {
++        std::vector<MenuItem> items;
++        for (int s = 1; s <= 9; ++s) {
++            const std::string d = file_date(state_file(b, s));
++            items.push_back({"Slot " + std::to_string(s), s, d.empty() ? "empty" : d});
++        }
++        const int slot = run_list(b, "Save and load", items, true,
++                                  b.netplay ? "Not during link play" : "");
++        if (slot < 0) return false;
++        if (b.netplay) continue;
++        const bool has = fs::exists(state_file(b, slot));
++        std::vector<MenuItem> act = {{"Save here", 1}};
++        if (has) act.push_back({"Load", 2});
++        const int a = run_list(b, "Slot " + std::to_string(slot), act);
++        if (a == 1) { b.save_slot = slot; return true; }
++        if (a == 2) { b.load_slot = slot; return true; }
++    }
++}
++
++// ---- Sound
++void sound_menu(Backend& b) {
++    static const char* devices[] = {"auto", "kobo", "bluealsa", "default"};
++    for (;;) {
++        const bool on = b.audio.running();
++        std::string status = on ? "Playing on " + b.audio.device_in_use()
++                                : (b.s.sound ? b.audio.last_error() : "Pair headphones in the Kobo's settings first");
++        std::vector<MenuItem> items = {
++            {"Sound", 1, on_off(b.s.sound)},
++            {"Output", 2, b.s.sound_device},
++            {"Volume", 3, std::to_string(b.s.volume) + "%"},
++            {"Play a test sound", 4},
++            {status.empty() ? "No Bluetooth audio found" : status, -1},
++        };
++        const int id = run_list(b, "Sound", items);
++        if (id < 0) break;
++        if (id == 1) {
++            b.s.sound = !b.s.sound;
++            if (b.s.sound) b.audio.start(b.s.sound_device, b.s.volume);
++            else b.audio.stop();
++        } else if (id == 2) {
++            size_t k = 0;
++            while (k < 4 && b.s.sound_device != devices[k]) ++k;
++            b.s.sound_device = devices[(k + 1) % 4];
++            if (b.s.sound) b.audio.start(b.s.sound_device, b.s.volume);
++        } else if (id == 3) {
++            b.s.volume = b.s.volume >= 100 ? 20 : b.s.volume + 20;
++            b.audio.set_volume(b.s.volume);
++        } else if (id == 4) {
++            if (!b.audio.running()) b.audio.start(b.s.sound_device, b.s.volume);
++            b.audio.beep();
++        }
++    }
++}
++
++// ---- Link play
++void write_link(Backend& b, const std::vector<std::string>& args) {
++    std::ofstream f(b.dir / ".netplay", std::ios::trunc);
++    for (auto& a : args) f << a << "\n";
++}
++
++void join_host(Backend& b, uint32_t ip, uint16_t session, const std::string& device) {
++    write_link(b, {"--netplay-bind", "0.0.0.0:" + std::to_string(kobo::kNetplayPort),
++                   "--netplay-peer", kobo::ipv4_string(ip) + ":" + std::to_string(kobo::kNetplayPort),
++                   "--netplay-seat", "1", "--netplay-session", std::to_string(session),
++                   "--netplay-device", device});
++    ask_restart(b, "link");
++}
++
++void link_menu(Backend& b) {
++    // Emerald only has the link cable; the wireless adapter came later (FRLG).
++    const std::string device = "cable";
++    for (;;) {
++        if (b.netplay) {
++            const uint32_t ip = kobo::local_ipv4();
++            std::vector<MenuItem> items;
++            if (b.net_seat == 0) {
++                items.push_back({"Your code", -1, kobo::encode_code(ip, uint16_t(b.net_session))});
++                items.push_back({"Address", -1, kobo::ipv4_string(ip)});
++                items.push_back({"Give your friend the code", -1});
++            } else {
++                items.push_back({"Joined a game", -1});
++            }
++            items.push_back({"Leave link play", 1});
++            if (run_list(b, "Link play", items, true, "Mods and cheats are off during link play") == 1) {
++                std::error_code ec;
++                fs::remove(b.dir / ".netplay", ec);
++                ask_restart(b, "solo");
++                return;
++            }
++            return;
++        }
++        const bool wifi = kobo::wifi_up();
++        std::vector<MenuItem> items = {
++            {"Host a game", 2},
++            {"Join with a code", 3},
++            {"Find games nearby", 4},
++            {wifi ? "Both Kobos on the same Wi-Fi" : "Turn on Wi-Fi in the Kobo first", -1},
++        };
++        const int id = run_list(b, "Link play", items, true, "Mods and cheats are off during link play");
++        if (id < 0) return;
++        if (!wifi) { show_note(b, "No Wi-Fi", {"Connect the Kobo to Wi-Fi,", "then come back here."}); continue; }
++        if (id == 2) {
++            const uint16_t session = uint16_t(1 + (now_ms() ^ uint32_t(getpid())) % 65000);
++            write_link(b, {"--netplay-bind", "0.0.0.0:" + std::to_string(kobo::kNetplayPort),
++                           "--netplay-seat", "0", "--netplay-session", std::to_string(session),
++                           "--netplay-device", device});
++            show_note(b, "Hosting", {"Your code is " + kobo::encode_code(kobo::local_ipv4(), session),
++                                     "The game restarts and waits", "for your friend."});
++            ask_restart(b, "link");
++            return;
++        }
++        if (id == 3) {
++            const std::string code = run_keypad(b, "Enter code", "0123456789ABCDEFGHJKMNPQRSTVWXYZ", 10,
++                                                "The 10 letters on your friend's Kobo");
++            uint32_t ip = 0; uint16_t session = 0;
++            if (code.empty()) continue;
++            if (!kobo::decode_code(code, &ip, &session)) { show_note(b, "Wrong code", {"Check it and try again."}); continue; }
++            join_host(b, ip, session, device);
++            return;
++        }
++        if (id == 4) {
++            show_wait(b, "Looking", "Searching for 3 seconds...");
++            const auto hosts = kobo::scan_lan(3000);
++            std::vector<MenuItem> found;
++            for (size_t i = 0; i < hosts.size(); ++i)
++                found.push_back({hosts[i].name, int(i), hosts[i].mode});
++            if (found.empty()) found.push_back({"No games found", -1});
++            const int pick = run_list(b, "Games nearby", found);
++            if (pick >= 0 && size_t(pick) < hosts.size()) {
++                join_host(b, hosts[size_t(pick)].ip, hosts[size_t(pick)].session, hosts[size_t(pick)].mode);
++                return;
++            }
++        }
++    }
++}
++
++// ---- Screen
++void screen_menu(Backend& b) {
 +    for (;;) {
 +        std::vector<MenuItem> items = {
-+            {"Resume", 1},
-+            {"Color: " + std::string(b.color_panel ? on_off(b.s.color) : "N/A (B/W panel)"), 2},
-+            {std::string("Orientation: ") + orientation_name(b.s.orientation), 3},
-+            {std::string("Refresh: ") + refresh_name(b.s.refresh), 4},
-+            {"Dither: " + on_off(b.s.dither), 5},
-+            {std::string("Scale: ") + (b.s.integer_scale ? "integer" : "fit"), 6},
-+            {"Panel FPS cap: " + std::to_string(b.s.fps), 7},
-+            {"Saturation: " + std::to_string(b.s.saturation) + "%", 8},
-+            {"Show FPS: " + on_off(b.s.show_fps), 9},
-+            {"Save state (slot 1)", 10},
-+            {"Load state (slot 1)", 11},
-+            {"Mods...", 12},
-+            {"Quit to Kobo", 13},
++            {"Colour (game and menus)", 2, b.color_panel ? on_off(b.s.color) : "B/W screen"},
++            {"Orientation", 3, b.s.orientation == Orientation::Portrait ? "Portrait"
++                             : b.s.orientation == Orientation::Landscape ? "Landscape" : "Landscape flipped"},
++            {"Refresh", 4, b.s.refresh == Refresh::Fast ? "Fast" : b.s.refresh == Refresh::Balanced ? "Balanced" : "Quality"},
++            {"Dither", 5, on_off(b.s.dither)},
++            {"Scale", 6, b.s.integer_scale ? "Sharp" : "Fit"},
++            {"Screen updates", 7, std::to_string(b.s.fps) + " / s"},
++            {"Colour boost", 8, std::to_string(b.s.saturation) + "%"},
++            {"Show FPS", 9, on_off(b.s.show_fps)},
 +        };
-+        const int id = run_list(b, "EmeraldRecomp", items);
-+        if (id == -1 || id == 1) break;
++        const int id = run_list(b, "Screen", items);
++        if (id < 0) return;
 +        switch (id) {
 +        case 2: if (b.color_panel) b.s.color = !b.s.color; break;
-+        case 3: b.s.orientation = Orientation((int(b.s.orientation) + 1) % 3); break;
++        case 3: b.s.orientation = Orientation((int(b.s.orientation) + 1) % 3); apply_rotation(b); break;
 +        case 4: b.s.refresh = Refresh((int(b.s.refresh) + 1) % 3); break;
 +        case 5: b.s.dither = !b.s.dither; break;
 +        case 6: b.s.integer_scale = !b.s.integer_scale; break;
@@ -1047,20 +1465,37 @@ index 0000000..184eea6
 +                  int k = 0; while (k < 6 && steps[k] <= b.s.fps) ++k; b.s.fps = steps[k % 6]; } break;
 +        case 8: b.s.saturation = b.s.saturation >= 200 ? 100 : b.s.saturation + 20; break;
 +        case 9: b.s.show_fps = !b.s.show_fps; break;
-+        case 10: b.save_slot = 1; goto done;
-+        case 11: b.load_slot = 1; goto done;
-+        case 12: mods_menu(b, restart); if (restart) goto done; break;
-+        case 13: b.quit = true; goto done;
-+        }
-+        if (b.s.orientation != before.orientation) {
-+            // Rotate now so the menu itself follows.
-+            apply_rotation(b);
 +        }
 +    }
-+done:
-+    if (restart) {
-+        std::ofstream(b.dir / ".restart") << "mods\n";
-+        b.quit = true;
++}
++
++// ---- Home
++void run_menu(Backend& b) {
++    TouchHub::instance().cancel_all(touch_clock_ms());
++    for (auto& c : b.contacts) c.active = false;
++    b.pad_keys = 0; b.turbo = false;
++    const Settings before = b.s;
++    for (;;) {
++        std::vector<MenuItem> items = {
++            {"Back to the game", 1},
++            {"Save and load", 2},
++            {"Screen", 3},
++            {"Sound", 4, b.audio.running() ? "On" : "Off"},
++            {"Link play", 5, b.netplay ? (b.net_seat == 0 ? "Hosting" : "Joined") : ""},
++            {"Cheats", 6},
++            {"Mods", 7},
++            {"Quit to Kobo", 8},
++        };
++        const int id = run_list(b, "Emerald", items, false);
++        if (id == -1 || id == 1) break;
++        if (id == 2 && states_menu(b)) break;
++        if (id == 3) screen_menu(b);
++        if (id == 4) sound_menu(b);
++        if (id == 5) link_menu(b);
++        if (id == 6) cheats_menu(b);
++        if (id == 7) mods_menu(b);
++        if (id == 8) b.quit = true;
++        if (b.quit) break;
 +    }
 +    save_settings(b.dir / "kobo.ini", b.s);
 +    build_color_luts(b);
@@ -1108,6 +1543,28 @@ index 0000000..184eea6
 +    b->native_h = int(std::max(b->st.screen_width, b->st.screen_height));
 +    std::fprintf(stderr, "host_kobo: %s (%s) %dx%d bpp=%u color=%d\n", b->st.device_name,
 +                 b->st.device_codename, b->native_w, b->native_h, b->st.bpp, int(b->color_panel));
++    // Our own command line: the ROM path (for save slots) and link play.
++    {
++        std::ifstream f("/proc/self/cmdline", std::ios::binary);
++        std::vector<std::string> args;
++        for (std::string a; std::getline(f, a, '\0');) args.push_back(a);
++        for (size_t i = 0; i + 1 < args.size(); ++i) {
++            if (args[i] == "--rom") b->rom = args[i + 1];
++            else if (args[i] == "--netplay-seat") { b->netplay = true; b->net_seat = std::atoi(args[i + 1].c_str()); }
++            else if (args[i] == "--netplay-session") b->net_session = unsigned(std::atoi(args[i + 1].c_str()));
++            else if (args[i] == "--netplay-device") b->net_device = args[i + 1];
++        }
++    }
++    const fs::path fonts = b->dir / "fonts";
++    b->fonts = fbink_add_ot_font((fonts / "Lato-Regular.ttf").c_str(), FNT_REGULAR) == 0 &&
++               fbink_add_ot_font((fonts / "Lato-Bold.ttf").c_str(), FNT_BOLD) == 0;
++    if (b->s.sound && !b->audio.start(b->s.sound_device, b->s.volume))
++        std::fprintf(stderr, "host_kobo: no sound: %s\n", b->audio.last_error().c_str());
++    if (b->netplay && b->net_seat == 0) {
++        char host[64] = "Kobo";
++        gethostname(host, sizeof host - 1);
++        b->beacon.start(host, uint16_t(b->net_session), b->net_device);
++    }
 +    build_color_luts(*b);
 +    apply_rotation(*b);
 +    layout(*b);
@@ -1123,6 +1580,9 @@ index 0000000..184eea6
 +    if (!impl_) return;
 +    auto* b = B(impl_);
 +    TouchHub::instance().cancel_all(touch_clock_ms());
++    b->beacon.stop();
++    b->audio.stop();
++    if (b->fonts) fbink_free_ot_fonts();
 +    for (int fd : b->touch_fds) { ioctl(fd, EVIOCGRAB, 0); ::close(fd); }
 +    for (int fd : b->key_fds) ::close(fd);
 +    if (b->fbfd >= 0) {
@@ -1163,8 +1623,12 @@ index 0000000..184eea6
 +void HostWindow::set_fullscreen(int) {}
 +int HostWindow::fullscreen() const { return 2; }
 +void HostWindow::adjust_scale(int) {}
-+void HostWindow::set_volume(int) {}
-+int HostWindow::volume() const { return 0; }
++void HostWindow::set_volume(int v) {
++    if (!impl_) return;
++    B(impl_)->s.volume = std::clamp(v, 0, 100);
++    B(impl_)->audio.set_volume(B(impl_)->s.volume);
++}
++int HostWindow::volume() const { return impl_ ? B(impl_)->s.volume : 0; }
 +int HostWindow::window_scale() const { return 1; }
 +void HostWindow::set_linear_filter(bool) {}
 +bool HostWindow::linear_filter() const { return false; }
@@ -1175,8 +1639,14 @@ index 0000000..184eea6
 +int HostWindow::scanline_strength() const { return 0; }
 +bool HostWindow::saved_audio_enhanced(bool&) const { return false; }
 +void HostWindow::save_audio_enhanced(bool) {}
-+void HostWindow::set_audio_enabled(bool) {}
-+bool HostWindow::audio_enabled() const { return false; }
++void HostWindow::set_audio_enabled(bool on) {
++    if (!impl_) return;
++    auto& b = *B(impl_);
++    b.s.sound = on;
++    if (on && !b.audio.running()) b.audio.start(b.s.sound_device, b.s.volume);
++    if (!on) b.audio.stop();
++}
++bool HostWindow::audio_enabled() const { return impl_ && B(impl_)->audio.running(); }
 +void HostWindow::set_resize_driven_view(bool) {}
 +
 +void HostWindow::configure_touch(bool policy, std::uint32_t claims, int, bool) {
@@ -1238,11 +1708,20 @@ index 0000000..184eea6
 +bool HostWindow::readback_native(const std::shared_ptr<const gba::GbaNativeDrawFrame>&, std::vector<uint8_t>&) { return false; }
 +#endif
 +
-+// No speaker on Kobo: PCM is dropped.
-+void HostWindow::push_audio_samples(const int16_t*, std::size_t) {}
-+void HostWindow::push_audio_block(const int16_t*, std::size_t, uint32_t) {}
-+void HostWindow::push_audio_stereo_block(const int16_t*, std::size_t, uint32_t) {}
-+void HostWindow::reset_audio() {}
++// Sound goes to Bluetooth when it's on (see kobo_audio.h), else it's dropped.
++void HostWindow::push_audio_samples(const int16_t* mono, std::size_t n) {
++    push_audio_block(mono, n, 65536);
++}
++void HostWindow::push_audio_block(const int16_t* mono, std::size_t n, uint32_t rate) {
++    if (!impl_ || !mono || !n || !B(impl_)->audio.running()) return;
++    std::vector<int16_t> lr(n * 2);
++    for (std::size_t i = 0; i < n; ++i) lr[i * 2] = lr[i * 2 + 1] = mono[i];
++    B(impl_)->audio.push(lr.data(), n, rate);
++}
++void HostWindow::push_audio_stereo_block(const int16_t* lr, std::size_t frames, uint32_t rate) {
++    if (impl_) B(impl_)->audio.push(lr, frames, rate);
++}
++void HostWindow::reset_audio() { if (impl_) B(impl_)->audio.reset(); }
 +
 +void HostWindow::service_events() {}
 +
@@ -1270,3 +1749,491 @@ index 0000000..184eea6
 +}
 +
 +} // namespace gbarecomp
+diff --git a/src/runtime/kobo_audio.cpp b/src/runtime/kobo_audio.cpp
+new file mode 100644
+index 0000000..c29574c
+--- /dev/null
++++ b/src/runtime/kobo_audio.cpp
+@@ -0,0 +1,245 @@
++#include "kobo_audio.h"
++
++#include <algorithm>
++#include <atomic>
++#include <cmath>
++#include <condition_variable>
++#include <cstdio>
++#include <mutex>
++#include <thread>
++#include <vector>
++
++#include <dlfcn.h>
++#include <csignal>
++#include <fstream>
++#include <unistd.h>
++#include <sys/wait.h>
++
++namespace gbarecomp::kobo {
++namespace {
++// Minimal libasound surface, resolved at run time.
++using snd_pcm_t = void;
++constexpr int SND_PCM_STREAM_PLAYBACK = 0;
++constexpr int SND_PCM_FORMAT_S16_LE = 2;
++constexpr int SND_PCM_ACCESS_RW_INTERLEAVED = 3;
++struct Alsa {
++    void* lib = nullptr;
++    int (*open)(snd_pcm_t**, const char*, int, int) = nullptr;
++    int (*set_params)(snd_pcm_t*, int, int, unsigned, unsigned, int, unsigned) = nullptr;
++    long (*writei)(snd_pcm_t*, const void*, unsigned long) = nullptr;
++    int (*recover)(snd_pcm_t*, int, int) = nullptr;
++    int (*close)(snd_pcm_t*) = nullptr;
++    int (*drop)(snd_pcm_t*) = nullptr;
++    int (*prepare)(snd_pcm_t*) = nullptr;
++    const char* (*strerror)(int) = nullptr;
++    bool load() {
++        if (lib) return true;
++        lib = dlopen("libasound.so.2", RTLD_NOW | RTLD_LOCAL);
++        if (!lib) return false;
++        bool ok = true;
++        auto sym = [&](auto& fn, const char* name) {
++            fn = reinterpret_cast<std::remove_reference_t<decltype(fn)>>(dlsym(lib, name));
++            ok = ok && fn;
++        };
++        sym(open, "snd_pcm_open"); sym(set_params, "snd_pcm_set_params");
++        sym(writei, "snd_pcm_writei"); sym(recover, "snd_pcm_recover");
++        sym(close, "snd_pcm_close"); sym(drop, "snd_pcm_drop");
++        sym(prepare, "snd_pcm_prepare"); sym(strerror, "snd_strerror");
++        return ok;
++    }
++};
++Alsa g_alsa;
++constexpr unsigned kOutRate = 48000;
++constexpr std::size_t kRingFrames = kOutRate / 4;  // 250 ms
++
++// Kobo's own audiobook player on MediaTek models (Clara Colour, Libra Colour,
++// Clara BW/2E) sends audio to the paired device through this GStreamer sink.
++// There is no ALSA device for it.
++const char* kGstPipe =
++    "gst-launch-1.0 -q fdsrc fd=0 do-timestamp=true ! "
++    "rawaudioparse use-sink-caps=false format=pcm pcm-format=s16le sample-rate=48000 num-channels=2 ! "
++    "queue max-size-time=500000000 ! mtkbtmwrpcaudiosink sync=false";
++
++bool mtk_bluetooth() {
++    std::ifstream f("/proc/net/unix");
++    std::string line;
++    while (std::getline(f, line))
++        if (line.find("mtkbtmwrpc") != std::string::npos) return true;
++    return access("/usr/lib/gstreamer-1.0/libgstmtkbtmwrpcaudiosink.so", F_OK) == 0 ||
++           system("gst-inspect-1.0 mtkbtmwrpcaudiosink >/dev/null 2>&1") == 0;
++}
++
++void bluetooth_on() {
++    // Same call Nickel makes. Harmless if it's already on.
++    system("dbus-send --system --print-reply --reply-timeout=3000 --dest=com.kobo.mtk.bluedroid "
++           "/org/bluez/hci0 org.freedesktop.DBus.Properties.Set string:org.bluez.Adapter1 "
++           "string:Powered variant:boolean:true >/dev/null 2>&1");
++}
++} // namespace
++
++struct Audio::Impl {
++    snd_pcm_t* pcm = nullptr;
++    FILE* gst = nullptr;              // stdin of gst-launch on MediaTek models
++    std::thread thread;
++    std::mutex m;
++    std::condition_variable cv;
++    std::vector<int16_t> ring = std::vector<int16_t>(kRingFrames * 2);
++    std::size_t head = 0, size = 0;
++    std::atomic<bool> stop{false};
++    std::atomic<int> volume{80};
++    double phase = 0.0;   // resampler position within the source block
++    int16_t last_l = 0, last_r = 0;
++
++    void write_ring(const int16_t* lr, std::size_t frames) {
++        std::lock_guard<std::mutex> lock(m);
++        for (std::size_t i = 0; i < frames; ++i) {
++            if (size == kRingFrames) {  // drop oldest: never block the guest
++                head = (head + 1) % kRingFrames; --size;
++            }
++            const std::size_t at = (head + size) % kRingFrames;
++            ring[at * 2] = lr[i * 2]; ring[at * 2 + 1] = lr[i * 2 + 1];
++            ++size;
++        }
++        cv.notify_one();
++    }
++    void run() {
++        std::vector<int16_t> chunk(512 * 2);
++        auto t0 = std::chrono::steady_clock::now();
++        uint64_t sent = 0;
++        while (!stop.load()) {
++            std::size_t n = 0;
++            {
++                std::unique_lock<std::mutex> lock(m);
++                cv.wait_for(lock, std::chrono::milliseconds(20), [&] { return size > 0 || stop.load(); });
++                n = std::min<std::size_t>(size, 512);
++                const int vol = volume.load();
++                for (std::size_t i = 0; i < n; ++i) {
++                    const std::size_t at = (head + i) % kRingFrames;
++                    chunk[i * 2] = int16_t(ring[at * 2] * vol / 100);
++                    chunk[i * 2 + 1] = int16_t(ring[at * 2 + 1] * vol / 100);
++                }
++                head = (head + n) % kRingFrames; size -= n;
++            }
++            if (!n) {  // keep the Bluetooth link fed with silence
++                std::fill(chunk.begin(), chunk.begin() + 256 * 2, 0);
++                n = 256;
++            }
++            if (gst) {
++                // The sink never pushes back, so pace writes to real time.
++                if (fwrite(chunk.data(), 4, n, gst) != n) { stop = true; break; }
++                fflush(gst);
++                sent += n;
++                const auto ahead = std::chrono::microseconds(sent * 1000000 / kOutRate) -
++                                   (std::chrono::steady_clock::now() - t0);
++                if (ahead > std::chrono::milliseconds(120))
++                    std::this_thread::sleep_for(ahead - std::chrono::milliseconds(120));
++                else if (ahead < -std::chrono::milliseconds(200)) { t0 = std::chrono::steady_clock::now(); sent = 0; }
++                continue;
++            }
++            long w = g_alsa.writei(pcm, chunk.data(), n);
++            if (w < 0) g_alsa.recover(pcm, int(w), 1);
++        }
++    }
++};
++
++bool Audio::start(const std::string& device, int volume_pct) {
++    stop();
++    error_.clear();
++    if ((device.empty() || device == "auto" || device == "kobo") && mtk_bluetooth()) {
++        bluetooth_on();
++        std::signal(SIGPIPE, SIG_IGN);
++        system("killall -9 gst-launch-1.0 >/dev/null 2>&1");  // only one pipe may hold the sink
++        FILE* p = popen(kGstPipe, "w");
++        if (p) {
++            device_ = "kobo";
++            impl_ = new Impl();
++            impl_->gst = p;
++            impl_->volume = std::clamp(volume_pct, 0, 100);
++            impl_->thread = std::thread([this] { impl_->run(); });
++            std::fprintf(stderr, "host_kobo: audio through Kobo Bluetooth\n");
++            return true;
++        }
++        error_ = "could not start gst-launch-1.0";
++        if (device == "kobo") return false;
++    }
++    if (!g_alsa.load()) { if (error_.empty()) error_ = "no Bluetooth audio found"; return false; }
++    std::vector<std::string> candidates;
++    if (device.empty() || device == "auto")
++        candidates = {"bluealsa", "default", "plughw:0,0"};
++    else
++        candidates = {device};
++    snd_pcm_t* pcm = nullptr;
++    for (const auto& name : candidates) {
++        int rc = g_alsa.open(&pcm, name.c_str(), SND_PCM_STREAM_PLAYBACK, 0);
++        if (rc < 0) { error_ = name + ": " + g_alsa.strerror(rc); pcm = nullptr; continue; }
++        rc = g_alsa.set_params(pcm, SND_PCM_FORMAT_S16_LE, SND_PCM_ACCESS_RW_INTERLEAVED, 2, kOutRate, 1, 120000);
++        if (rc < 0) { error_ = name + ": " + g_alsa.strerror(rc); g_alsa.close(pcm); pcm = nullptr; continue; }
++        device_ = name;
++        break;
++    }
++    if (!pcm) return false;
++    impl_ = new Impl();
++    impl_->pcm = pcm;
++    impl_->volume = std::clamp(volume_pct, 0, 100);
++    impl_->thread = std::thread([this] { impl_->run(); });
++    std::fprintf(stderr, "host_kobo: audio on ALSA '%s'\n", device_.c_str());
++    return true;
++}
++
++void Audio::stop() {
++    if (!impl_) return;
++    impl_->stop = true;
++    impl_->cv.notify_all();
++    if (impl_->thread.joinable()) impl_->thread.join();
++    if (impl_->gst) pclose(impl_->gst);
++    else { g_alsa.drop(impl_->pcm); g_alsa.close(impl_->pcm); }
++    delete impl_;
++    impl_ = nullptr;
++}
++Audio::~Audio() { stop(); }
++bool Audio::running() const { return impl_ != nullptr; }
++const std::string& Audio::device_in_use() const { return device_; }
++const std::string& Audio::last_error() const { return error_; }
++void Audio::set_volume(int pct) { if (impl_) impl_->volume = std::clamp(pct, 0, 100); }
++
++void Audio::push(const int16_t* lr, std::size_t frames, uint32_t rate) {
++    if (!impl_ || !lr || !frames || !rate) return;
++    // Linear resample rate -> 48 kHz.
++    const double step = double(rate) / kOutRate;
++    std::vector<int16_t> out;
++    out.reserve(std::size_t(frames / step + 2) * 2);
++    double& pos = impl_->phase;
++    while (pos < double(frames)) {
++        const std::size_t i = std::size_t(pos);
++        const double f = pos - double(i);
++        const int16_t l0 = i == 0 ? impl_->last_l : lr[(i - 1) * 2];
++        const int16_t r0 = i == 0 ? impl_->last_r : lr[(i - 1) * 2 + 1];
++        const int16_t l1 = lr[i * 2], r1 = lr[i * 2 + 1];
++        out.push_back(int16_t(l0 + (l1 - l0) * f));
++        out.push_back(int16_t(r0 + (r1 - r0) * f));
++        pos += step;
++    }
++    pos -= double(frames);
++    impl_->last_l = lr[(frames - 1) * 2];
++    impl_->last_r = lr[(frames - 1) * 2 + 1];
++    impl_->write_ring(out.data(), out.size() / 2);
++}
++
++void Audio::reset() {
++    if (!impl_) return;
++    std::lock_guard<std::mutex> lock(impl_->m);
++    impl_->head = impl_->size = 0;
++    impl_->phase = 0;
++}
++
++void Audio::beep() {
++    if (!impl_) return;
++    std::vector<int16_t> tone(kOutRate / 5 * 2);
++    for (std::size_t i = 0; i < tone.size() / 2; ++i) {
++        const int16_t v = int16_t(std::sin(i * 2.0 * M_PI * 880.0 / kOutRate) * 6000);
++        tone[i * 2] = tone[i * 2 + 1] = v;
++    }
++    impl_->write_ring(tone.data(), tone.size() / 2);
++}
++
++} // namespace gbarecomp::kobo
+diff --git a/src/runtime/kobo_audio.h b/src/runtime/kobo_audio.h
+new file mode 100644
+index 0000000..a3b9eb0
+--- /dev/null
++++ b/src/runtime/kobo_audio.h
+@@ -0,0 +1,32 @@
++// Sound for the Kobo host. Kobos have no speaker, so this goes to Bluetooth
++// headphones or a speaker paired in the Kobo's own settings.
++// MediaTek models: same GStreamer sink as Kobo's audiobook player.
++// Older BlueZ models: ALSA "bluealsa". Nothing found = no sound.
++#pragma once
++#include <cstddef>
++#include <cstdint>
++#include <string>
++
++namespace gbarecomp::kobo {
++
++class Audio {
++public:
++    // device: "auto", "kobo" (MediaTek sink) or an ALSA name like "bluealsa".
++    bool start(const std::string& device, int volume_pct);
++    void stop();
++    bool running() const;
++    const std::string& device_in_use() const;
++    const std::string& last_error() const;
++    void set_volume(int pct);
++    // Interleaved S16 stereo frames at `rate` (guest rates 32768..262144).
++    void push(const int16_t* stereo, std::size_t frames, uint32_t rate);
++    void reset();
++    void beep();  // short test tone
++    ~Audio();
++private:
++    struct Impl;
++    Impl* impl_ = nullptr;
++    std::string device_, error_;
++};
++
++} // namespace gbarecomp::kobo
+diff --git a/src/runtime/kobo_net.cpp b/src/runtime/kobo_net.cpp
+new file mode 100644
+index 0000000..e94497b
+--- /dev/null
++++ b/src/runtime/kobo_net.cpp
+@@ -0,0 +1,145 @@
++#include "kobo_net.h"
++
++#include <algorithm>
++#include <cctype>
++#include <chrono>
++#include <cstdio>
++#include <cstring>
++#include <fstream>
++
++#include <arpa/inet.h>
++#include <ifaddrs.h>
++#include <net/if.h>
++#include <netinet/in.h>
++#include <sys/socket.h>
++#include <unistd.h>
++
++namespace gbarecomp::kobo {
++namespace {
++const char kAlphabet[] = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";  // Crockford
++constexpr char kMagic[] = "EMRK1";
++}
++
++std::string encode_code(uint32_t ip, uint16_t session) {
++    uint64_t v = (uint64_t(ip) << 16) | session;   // 48 bits -> 10 symbols
++    char out[11];
++    for (int i = 9; i >= 0; --i) { out[i] = kAlphabet[v & 31]; v >>= 5; }
++    out[10] = 0;
++    return std::string(out, 5) + "-" + std::string(out + 5, 5);
++}
++
++bool decode_code(const std::string& code, uint32_t* ip, uint16_t* session) {
++    uint64_t v = 0;
++    int n = 0;
++    for (char c : code) {
++        if (c == '-' || c == ' ') continue;
++        c = char(std::toupper(static_cast<unsigned char>(c)));
++        if (c == 'O') c = '0';
++        if (c == 'I' || c == 'L') c = '1';
++        const char* p = std::strchr(kAlphabet, c);
++        if (!p || !c) return false;
++        v = (v << 5) | uint64_t(p - kAlphabet);
++        ++n;
++    }
++    if (n != 10) return false;
++    *ip = uint32_t(v >> 16);
++    *session = uint16_t(v & 0xFFFF);
++    return *ip != 0;
++}
++
++std::string ipv4_string(uint32_t ip) {
++    char b[20];
++    std::snprintf(b, sizeof b, "%u.%u.%u.%u", ip >> 24, (ip >> 16) & 255, (ip >> 8) & 255, ip & 255);
++    return b;
++}
++
++bool parse_ipv4(const std::string& t, uint32_t* ip) {
++    in_addr a{};
++    if (inet_pton(AF_INET, t.c_str(), &a) != 1) return false;
++    *ip = ntohl(a.s_addr);
++    return true;
++}
++
++uint32_t local_ipv4() {
++    ifaddrs* list = nullptr;
++    if (getifaddrs(&list) != 0) return 0;
++    uint32_t best = 0;
++    for (ifaddrs* i = list; i; i = i->ifa_next) {
++        if (!i->ifa_addr || i->ifa_addr->sa_family != AF_INET) continue;
++        if (i->ifa_flags & IFF_LOOPBACK) continue;
++        const uint32_t ip = ntohl(reinterpret_cast<sockaddr_in*>(i->ifa_addr)->sin_addr.s_addr);
++        if (!best || std::strncmp(i->ifa_name, "wlan", 4) == 0 || std::strncmp(i->ifa_name, "eth", 3) == 0)
++            best = ip;
++    }
++    freeifaddrs(list);
++    return best;
++}
++
++bool wifi_up() { return local_ipv4() != 0; }
++
++void Beacon::start(const std::string& name, uint16_t session, const std::string& mode) {
++    stop();
++    run_ = true;
++    thread_ = std::thread([this, name, session, mode] {
++        const int fd = socket(AF_INET, SOCK_DGRAM, 0);
++        if (fd < 0) return;
++        int yes = 1;
++        setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &yes, sizeof yes);
++        sockaddr_in to{};
++        to.sin_family = AF_INET;
++        to.sin_port = htons(kBeaconPort);
++        to.sin_addr.s_addr = htonl(INADDR_BROADCAST);
++        char msg[160];
++        std::snprintf(msg, sizeof msg, "%s|%u|%s|%s", kMagic, unsigned(session), mode.c_str(), name.c_str());
++        while (run_.load()) {
++            sendto(fd, msg, std::strlen(msg), 0, reinterpret_cast<sockaddr*>(&to), sizeof to);
++            for (int i = 0; i < 10 && run_.load(); ++i)
++                std::this_thread::sleep_for(std::chrono::milliseconds(100));
++        }
++        ::close(fd);
++    });
++}
++
++void Beacon::stop() {
++    run_ = false;
++    if (thread_.joinable()) thread_.join();
++}
++
++std::vector<LanHost> scan_lan(int ms) {
++    std::vector<LanHost> hosts;
++    const int fd = socket(AF_INET, SOCK_DGRAM, 0);
++    if (fd < 0) return hosts;
++    int yes = 1;
++    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof yes);
++    sockaddr_in me{};
++    me.sin_family = AF_INET;
++    me.sin_port = htons(kBeaconPort);
++    me.sin_addr.s_addr = htonl(INADDR_ANY);
++    if (bind(fd, reinterpret_cast<sockaddr*>(&me), sizeof me) != 0) { ::close(fd); return hosts; }
++    timeval tv{0, 200000};
++    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
++    const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
++    const uint32_t self = local_ipv4();
++    while (std::chrono::steady_clock::now() < end) {
++        char buf[256];
++        sockaddr_in from{};
++        socklen_t len = sizeof from;
++        const ssize_t n = recvfrom(fd, buf, sizeof buf - 1, 0, reinterpret_cast<sockaddr*>(&from), &len);
++        if (n <= 0) continue;
++        buf[n] = 0;
++        if (std::strncmp(buf, kMagic, std::strlen(kMagic)) != 0) continue;
++        LanHost h;
++        h.ip = ntohl(from.sin_addr.s_addr);
++        if (h.ip == self) continue;
++        char mode[32] = {}, name[96] = {};
++        unsigned session = 0;
++        if (std::sscanf(buf + std::strlen(kMagic), "|%u|%31[^|]|%95[^\n]", &session, mode, name) < 2) continue;
++        h.session = uint16_t(session); h.mode = mode; h.name = name;
++        if (std::none_of(hosts.begin(), hosts.end(), [&](const LanHost& o) { return o.ip == h.ip; }))
++            hosts.push_back(h);
++    }
++    ::close(fd);
++    return hosts;
++}
++
++} // namespace gbarecomp::kobo
+diff --git a/src/runtime/kobo_net.h b/src/runtime/kobo_net.h
+new file mode 100644
+index 0000000..f441108
+--- /dev/null
++++ b/src/runtime/kobo_net.h
+@@ -0,0 +1,42 @@
++// Link play helpers: connection codes, our address, finding games on the
++// same Wi-Fi. The game traffic itself is gbarecomp netplay.
++#pragma once
++#include <atomic>
++#include <cstdint>
++#include <string>
++#include <thread>
++#include <vector>
++
++namespace gbarecomp::kobo {
++
++constexpr uint16_t kNetplayPort = 7840;   // game traffic (host binds here)
++constexpr uint16_t kBeaconPort = 7839;    // LAN discovery broadcast
++
++// "ABCDE-FGHJK": IPv4 + session (16 bits) in Crockford base32. Typed on a
++// keypad instead of an address; no server involved.
++std::string encode_code(uint32_t ipv4_host_order, uint16_t session);
++bool decode_code(const std::string& code, uint32_t* ipv4_host_order, uint16_t* session);
++std::string ipv4_string(uint32_t ipv4_host_order);
++bool parse_ipv4(const std::string& text, uint32_t* ipv4_host_order);
++
++// First non-loopback IPv4 (wlan0 preferred). 0 when offline.
++uint32_t local_ipv4();
++bool wifi_up();
++
++struct LanHost { std::string name; uint32_t ip = 0; uint16_t session = 0; std::string mode; };
++
++// Host side: announce once a second until stopped.
++class Beacon {
++public:
++    void start(const std::string& name, uint16_t session, const std::string& mode);
++    void stop();
++    ~Beacon() { stop(); }
++private:
++    std::thread thread_;
++    std::atomic<bool> run_{false};
++};
++
++// Listen for beacons for `ms` milliseconds.
++std::vector<LanHost> scan_lan(int ms);
++
++} // namespace gbarecomp::kobo
