@@ -1,0 +1,83 @@
+name: Kobo build
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  kobo:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      KOBO_TRIPLE: arm-kobov4-linux-gnueabihf
+      KOXTOOLCHAIN_TAG: "2026.08"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Submodules (engine + launcher, not the decomp)
+        run: git submodule update --init --recursive --depth 1 gbarecomp recomp-ui
+
+      - name: Host packages
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq cmake ninja-build python3 g++ zstd zip ccache
+
+      - name: Kobo toolchain (koxtoolchain prebuilt)
+        run: |
+          mkdir -p ~/x-tools
+          curl -fsSL "https://github.com/koreader/koxtoolchain/releases/download/${KOXTOOLCHAIN_TAG}/kobov4.tar.zst" \
+            | zstd -d | tar -x -C ~/x-tools
+          GCC=$(find ~/x-tools -type f -name "${KOBO_TRIPLE}-gcc" | head -n 1)
+          test -n "$GCC" || { echo "toolchain layout changed"; find ~/x-tools -maxdepth 3; exit 1; }
+          echo "KOBO_TC_PREFIX=$(dirname "$(dirname "$GCC")")" >> "$GITHUB_ENV"
+          "$GCC" --version | head -1
+
+      - name: ROM (from the EMERALD_ROM_URL secret, never committed)
+        env:
+          ROM_URL: ${{ secrets.EMERALD_ROM_URL }}
+        run: |
+          if [ -z "$ROM_URL" ]; then
+            echo "::error::Add a repository secret EMERALD_ROM_URL: a private direct-download link to your own Pokemon Emerald (USA) .gba (or .zip)."
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/rom"
+          curl -fsSL "$ROM_URL" -o "$RUNNER_TEMP/rom/download"
+          if unzip -tq "$RUNNER_TEMP/rom/download" >/dev/null 2>&1; then
+            unzip -joq "$RUNNER_TEMP/rom/download" '*.gba' -d "$RUNNER_TEMP/rom"
+            mv "$(ls "$RUNNER_TEMP"/rom/*.gba | head -n 1)" "$RUNNER_TEMP/rom/emerald.gba"
+          else
+            mv "$RUNNER_TEMP/rom/download" "$RUNNER_TEMP/rom/emerald.gba"
+          fi
+          echo "f3ae088181bf583e55daf962a92bb46f4f1d07b7  $RUNNER_TEMP/rom/emerald.gba" | sha1sum -c --quiet \
+            || { echo "::error::ROM sha1 mismatch: need Pokemon Emerald (USA)"; exit 1; }
+
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-kobo-${{ github.sha }}
+          restore-keys: ccache-kobo-
+
+      - name: Build
+        env:
+          CCACHE_DIR: ~/.cache/ccache
+        run: |
+          export JOBS=$(nproc)
+          bash kobo/build.sh "$RUNNER_TEMP/rom/emerald.gba"
+          rm -rf "$RUNNER_TEMP/rom"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: EmeraldRecomp-kobo
+          path: build-kobo/EmeraldRecomp-kobo.zip
+          retention-days: 3
+
+      - name: Build logs on failure
+        if: failure()
+        run: |
+          for f in build-kobo/host-tools/*.err build-kobo/arm/host-tools/*.err; do
+            [ -f "$f" ] && { echo "== $f"; tail -n 80 "$f"; }
+          done || true

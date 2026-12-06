@@ -1,0 +1,1272 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 1a3adac..f5b7b3f 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -208,7 +208,7 @@ option(GBA_COSIM
+     "Build the first-divergence co-simulation oracle (state hash + TCP park/step)"
+     OFF)
+ 
+-if(NOT EMSCRIPTEN)
++if(NOT EMSCRIPTEN AND NOT GBARECOMP_KOBO_HOST)
+ if(ANDROID AND TARGET SDL2::SDL2)
+     # Android applications provide SDL from the parent Gradle/CMake project.
+     # Reusing that target keeps SDLActivity's libSDL2.so as the single backend.
+@@ -583,6 +583,7 @@ if(GBARECOMP_SCANLINE_IMPLEMENTATION STREQUAL "HLE")
+ endif()
+ target_include_directories(gbarecomp_runtime PUBLIC src/runtime)
+ option(GBARECOMP_WEB_HOST "Build the browser HostWindow backend" OFF)
++option(GBARECOMP_KOBO_HOST "Build the Kobo e-reader (FBInk/evdev) HostWindow backend" OFF)
+ if(EMSCRIPTEN AND NOT GBARECOMP_WEB_HOST)
+     message(FATAL_ERROR
+         "Emscripten builds require -DGBARECOMP_WEB_HOST=ON; use "
+@@ -602,7 +603,18 @@ endif()
+ if(EMSCRIPTEN AND GBARECOMP_RUNTIME_UI_ROOT)
+     message(FATAL_ERROR "The SDL_Renderer2 runtime UI is unavailable on wasm; use the HTML host controls")
+ endif()
+-if(GBARECOMP_WEB_HOST)
++if(GBARECOMP_KOBO_HOST)
++    # Kobo e-reader backend: FBInk + evdev, no SDL (see ../kobo/README.md).
++    target_sources(gbarecomp_runtime PRIVATE src/runtime/host_window_kobo.cpp)
++    target_compile_definitions(gbarecomp_runtime PUBLIC GBARECOMP_KOBO_HOST=1)
++    if(NOT FBINK_ROOT)
++        message(FATAL_ERROR "GBARECOMP_KOBO_HOST needs -DFBINK_ROOT=<built FBInk tree with libfbink.a>")
++    endif()
++    target_include_directories(gbarecomp_runtime PRIVATE "${FBINK_ROOT}")
++    find_library(FBINK_LIBRARY NAMES fbink PATHS "${FBINK_ROOT}/Release/static" "${FBINK_ROOT}/Release" "${FBINK_ROOT}" NO_DEFAULT_PATH REQUIRED)
++    target_link_libraries(gbarecomp_runtime PUBLIC "${FBINK_LIBRARY}" m)
++    message(STATUS "gbarecomp: host_backend=kobo (FBInk ${FBINK_LIBRARY})")
++elseif(GBARECOMP_WEB_HOST)
+     target_sources(gbarecomp_runtime PRIVATE src/runtime/host_window_web.cpp)
+     target_compile_definitions(gbarecomp_runtime PUBLIC GBARECOMP_WEB_HOST=1)
+     message(STATUS "gbarecomp: host_backend=web")
+diff --git a/cmake/GbaBuildProfile.cmake b/cmake/GbaBuildProfile.cmake
+index 9794a76..71d37bf 100644
+--- a/cmake/GbaBuildProfile.cmake
++++ b/cmake/GbaBuildProfile.cmake
+@@ -80,6 +80,9 @@ elseif(_gba_android)
+     else()
+         set(GBARECOMP_PICTURE_BACKEND native-gpu CACHE STRING "Experimental Android native GPU picture path" FORCE)
+     endif()
++elseif(GBARECOMP_KOBO_HOST)
++    # Kobo has no GPU: reuse the established software-scanline picture path.
++    set(GBARECOMP_PICTURE_BACKEND android-legacy CACHE STRING "Software scanline picture path (Kobo)" FORCE)
+ elseif(GBARECOMP_PICTURE_BACKEND STREQUAL lle OR GBARECOMP_PICTURE_BACKEND STREQUAL android-legacy)
+     set(GBARECOMP_PICTURE_BACKEND native-gpu CACHE STRING "Native picture backend" FORCE)
+ endif()
+diff --git a/cmake/GbaGame.cmake b/cmake/GbaGame.cmake
+index badf0a0..91a0c82 100644
+--- a/cmake/GbaGame.cmake
++++ b/cmake/GbaGame.cmake
+@@ -5,7 +5,12 @@ set(CMAKE_CXX_STANDARD 20)
+ set(CMAKE_CXX_STANDARD_REQUIRED ON)
+ get_filename_component(GBARECOMP_ROOT "${CMAKE_CURRENT_LIST_DIR}/.." ABSOLUTE)
+ set(RECOMP_UI_ROOT "${CMAKE_SOURCE_DIR}/recomp-ui" CACHE PATH "Shared launcher checkout")
+-set(GBARECOMP_RUNTIME_UI_ROOT "${RECOMP_UI_ROOT}" CACHE PATH "Runtime launcher checkout")
++if(GBARECOMP_KOBO_HOST)
++    # The ImGui runtime overlay needs SDL; Kobo draws its own menu with FBInk.
++    set(GBARECOMP_RUNTIME_UI_ROOT "" CACHE PATH "Runtime launcher checkout" FORCE)
++else()
++    set(GBARECOMP_RUNTIME_UI_ROOT "${RECOMP_UI_ROOT}" CACHE PATH "Runtime launcher checkout")
++endif()
+ include("${CMAKE_CURRENT_LIST_DIR}/GbaBuildProfile.cmake")
+ set(GBARECOMP_ROM "" CACHE FILEPATH "Original cartridge image, read-only input")
+ set(GBARECOMP_BIOS "" CACHE FILEPATH "Optional original BIOS; required for LLE/online")
+@@ -148,30 +153,38 @@ function(gbarecomp_add_game target)
+     endif()
+     gbarecomp_target_runtime(${target})
+     gbarecomp_stage_mingw_runtime(${target})
+-    add_library(${target}_launcher STATIC "${GBARECOMP_ROOT}/src/runtime/game_launcher_boot.cpp")
+-    target_include_directories(${target}_launcher PRIVATE "${GBARECOMP_ROOT}/src/runtime" "${GBARECOMP_ROOT}/src/gba")
+-    target_compile_definitions(${target}_launcher PRIVATE GBARECOMP_ENABLE_MODS=1)
+-    set_property(TARGET ${target}_launcher PROPERTY POSITION_INDEPENDENT_CODE ON)
+-    set(_art "")
+-    if(GAME_BOXART)
+-        set(_art BOXART "${CMAKE_CURRENT_SOURCE_DIR}/${GAME_BOXART}")
+-    endif()
+-    recomp_target_launcher_ui(${target}_launcher CONSOLE gba ${_art})
+-    # The shared seam includes the native frame API, which requires C++20.
+-    target_compile_features(${target}_launcher PRIVATE cxx_std_20)
+-    if(NOT TARGET SDL2::SDL2)
+-        find_package(SDL2 REQUIRED)
+-    endif()
+-    target_link_libraries(${target}_launcher PUBLIC SDL2::SDL2)
+-    if(WIN32)
+-        target_link_libraries(${target}_launcher PUBLIC opengl32)
+-    endif()
+-    target_link_libraries(${target} PRIVATE ${target}_launcher)
++    if(GBARECOMP_KOBO_HOST)
++        # No SDL launcher on Kobo: the shell launcher passes --rom and the
++        # in-game Kobo menu edits mods/state.toml directly.
++        target_sources(${target} PRIVATE "${GBARECOMP_ROOT}/src/runtime/game_launcher_boot_kobo.cpp")
++    else()
++        add_library(${target}_launcher STATIC "${GBARECOMP_ROOT}/src/runtime/game_launcher_boot.cpp")
++        target_include_directories(${target}_launcher PRIVATE "${GBARECOMP_ROOT}/src/runtime" "${GBARECOMP_ROOT}/src/gba")
++        target_compile_definitions(${target}_launcher PRIVATE GBARECOMP_ENABLE_MODS=1)
++        set_property(TARGET ${target}_launcher PROPERTY POSITION_INDEPENDENT_CODE ON)
++        set(_art "")
++        if(GAME_BOXART)
++            set(_art BOXART "${CMAKE_CURRENT_SOURCE_DIR}/${GAME_BOXART}")
++        endif()
++        recomp_target_launcher_ui(${target}_launcher CONSOLE gba ${_art})
++        # The shared seam includes the native frame API, which requires C++20.
++        target_compile_features(${target}_launcher PRIVATE cxx_std_20)
++        if(NOT TARGET SDL2::SDL2)
++            find_package(SDL2 REQUIRED)
++        endif()
++        target_link_libraries(${target}_launcher PUBLIC SDL2::SDL2)
++        if(WIN32)
++            target_link_libraries(${target}_launcher PUBLIC opengl32)
++        endif()
++        target_link_libraries(${target} PRIVATE ${target}_launcher)
++    endif()
+     if(GAME_NETPLAY)
+         target_compile_definitions(${target} PRIVATE GBAGAME_NETPLAY=1)
+         target_link_libraries(${target} PRIVATE gbarecomp_netplay)
+         gbarecomp_target_netplay_identity(${target} "${CMAKE_CURRENT_SOURCE_DIR}" "${_generated}")
+-        gbarecomp_target_netplay_launcher(${target}_launcher)
++        if(TARGET ${target}_launcher)
++            gbarecomp_target_netplay_launcher(${target}_launcher)
++        endif()
+     endif()
+     if(NOT GAME_STACK)
+         set(GAME_STACK 16777216)
+diff --git a/src/runtime/game_launcher_boot_kobo.cpp b/src/runtime/game_launcher_boot_kobo.cpp
+new file mode 100644
+index 0000000..bac1dc9
+--- /dev/null
++++ b/src/runtime/game_launcher_boot_kobo.cpp
+@@ -0,0 +1,6 @@
++// Kobo builds have no SDL launcher; the device launch script supplies --rom.
++#include "game_launcher_boot.h"
++
++int game_launcher_preboot(std::vector<std::string>&, const gbarecomp::RunOptions&) {
++    return 0;
++}
+diff --git a/src/runtime/host_window_kobo.cpp b/src/runtime/host_window_kobo.cpp
+new file mode 100644
+index 0000000..184eea6
+--- /dev/null
++++ b/src/runtime/host_window_kobo.cpp
+@@ -0,0 +1,1122 @@
++// host_window_kobo.cpp — HostWindow for Kobo e-readers (Clara Colour first).
++//
++// Built with -DGBARECOMP_KOBO_HOST=ON. No SDL: the panel goes through FBInk
++// (fbink_print_raw_data + fbink_refresh), input comes straight from evdev, and
++// audio is discarded (Kobo devices have no speaker).
++//
++// Everything a player may want to change lives in <exe dir>/kobo.ini and in the
++// in-game menu (tap MENU or press the power button):
++//   color        on/off      Kaleido colour, or grayscale (works on B/W Kobos)
++//   orientation  portrait | landscape | landscape_flipped
++//   refresh      fast | balanced | quality   (waveform choice)
++//   dither       on/off      ordered dither (grayscale) / HW dither (colour)
++//   scale        integer | fit
++//   fps          panel refreshes per second cap (2..30)
++//   full_every   flashing cleanup after N partial refreshes (0 = never)
++//   saturation, contrast   colour boost for the washed-out Kaleido layer (%)
++//   touch_swap / touch_mirror_x / touch_mirror_y / touch_flip_landscape
++//                overrides for panels whose touch layer FBInk mis-describes
++// The Mods page edits <exe dir>/mods/state.toml (the same file the desktop
++// launcher writes) and restarts the game so the mod runtime picks it up.
++#include "host_window.h"
++#include "host_overlay.h"
++#include "presentation_layout.h"
++#include "touch_input.h"
++
++extern "C" {
++#include <fbink.h>
++}
++
++#include <algorithm>
++#include <atomic>
++#include <cerrno>
++#include <chrono>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <filesystem>
++#include <fstream>
++#include <map>
++#include <sstream>
++#include <string>
++#include <thread>
++#include <vector>
++
++#include <dirent.h>
++#include <fcntl.h>
++#include <linux/input.h>
++#include <sys/ioctl.h>
++#include <unistd.h>
++
++namespace fs = std::filesystem;
++
++namespace gbarecomp {
++namespace {
++
++// ---------------------------------------------------------------- settings
++enum class Orientation { Portrait = 0, Landscape = 1, LandscapeFlipped = 2 };
++enum class Refresh { Fast = 0, Balanced = 1, Quality = 2 };
++
++struct Settings {
++    bool color = true;
++    Orientation orientation = Orientation::Portrait;
++    Refresh refresh = Refresh::Balanced;
++    bool dither = true;
++    bool integer_scale = false;
++    int fps = 8;
++    int full_every = 60;
++    int saturation = 140;
++    int contrast = 115;
++    int touch_swap = -1, touch_mirror_x = -1, touch_mirror_y = -1;  // -1 = FBInk
++    bool touch_flip_landscape = false;
++    bool show_fps = false;
++};
++
++std::string trim(std::string s) {
++    const auto a = s.find_first_not_of(" \t\r\n");
++    if (a == std::string::npos) return {};
++    const auto b = s.find_last_not_of(" \t\r\n");
++    return s.substr(a, b - a + 1);
++}
++bool truthy(const std::string& v) { return v == "1" || v == "on" || v == "true" || v == "yes"; }
++
++const char* orientation_name(Orientation o) {
++    return o == Orientation::Portrait ? "portrait"
++         : o == Orientation::Landscape ? "landscape" : "landscape_flipped";
++}
++const char* refresh_name(Refresh r) {
++    return r == Refresh::Fast ? "fast" : r == Refresh::Balanced ? "balanced" : "quality";
++}
++
++void load_settings(const fs::path& path, Settings& s) {
++    std::ifstream f(path);
++    std::string line;
++    while (std::getline(f, line)) {
++        if (const auto hash = line.find('#'); hash != std::string::npos) line.resize(hash);
++        line = trim(line);
++        if (line.empty() || line[0] == ';' || line[0] == '[') continue;
++        const auto eq = line.find('=');
++        if (eq == std::string::npos) continue;
++        const std::string k = trim(line.substr(0, eq)), v = trim(line.substr(eq + 1));
++        const int n = std::atoi(v.c_str());
++        if (k == "color") s.color = truthy(v);
++        else if (k == "orientation")
++            s.orientation = v == "landscape" ? Orientation::Landscape
++                          : v == "landscape_flipped" ? Orientation::LandscapeFlipped
++                          : Orientation::Portrait;
++        else if (k == "refresh")
++            s.refresh = v == "fast" ? Refresh::Fast : v == "quality" ? Refresh::Quality : Refresh::Balanced;
++        else if (k == "dither") s.dither = truthy(v);
++        else if (k == "scale") s.integer_scale = v == "integer";
++        else if (k == "fps") s.fps = std::clamp(n, 2, 30);
++        else if (k == "full_every") s.full_every = std::clamp(n, 0, 10000);
++        else if (k == "saturation") s.saturation = std::clamp(n, 0, 300);
++        else if (k == "contrast") s.contrast = std::clamp(n, 50, 200);
++        else if (k == "touch_swap") s.touch_swap = n ? 1 : 0;
++        else if (k == "touch_mirror_x") s.touch_mirror_x = n ? 1 : 0;
++        else if (k == "touch_mirror_y") s.touch_mirror_y = n ? 1 : 0;
++        else if (k == "touch_flip_landscape") s.touch_flip_landscape = truthy(v);
++        else if (k == "show_fps") s.show_fps = truthy(v);
++    }
++}
++
++void save_settings(const fs::path& path, const Settings& s) {
++    const fs::path tmp = path.string() + ".tmp";
++    {
++        std::ofstream f(tmp, std::ios::trunc);
++        if (!f) return;
++        f << "# EmeraldRecomp Kobo settings (also editable from the in-game MENU)\n"
++          << "color = " << (s.color ? "on" : "off") << "\n"
++          << "orientation = " << orientation_name(s.orientation) << "\n"
++          << "refresh = " << refresh_name(s.refresh) << "\n"
++          << "dither = " << (s.dither ? "on" : "off") << "\n"
++          << "scale = " << (s.integer_scale ? "integer" : "fit") << "\n"
++          << "fps = " << s.fps << "\n"
++          << "full_every = " << s.full_every << "\n"
++          << "saturation = " << s.saturation << "\n"
++          << "contrast = " << s.contrast << "\n"
++          << "show_fps = " << (s.show_fps ? "on" : "off") << "\n";
++        if (s.touch_swap >= 0) f << "touch_swap = " << s.touch_swap << "\n";
++        if (s.touch_mirror_x >= 0) f << "touch_mirror_x = " << s.touch_mirror_x << "\n";
++        if (s.touch_mirror_y >= 0) f << "touch_mirror_y = " << s.touch_mirror_y << "\n";
++        f << "touch_flip_landscape = " << (s.touch_flip_landscape ? "on" : "off") << "\n";
++    }
++    std::error_code ec;
++    fs::rename(tmp, path, ec);
++    ::sync();
++}
++
++// ---------------------------------------------------------------- mods
++// The engine's mod runtime reads <player dir>/mods/state.toml at boot. This is
++// a small editor for that file: it lists every [[feature]] (and its choice
++// options) found in installed manifests and rewrites the selections.
++struct ModChoice { std::string value, label; };
++struct ModOption {
++    std::string id, label, def;
++    std::vector<ModChoice> choices;
++};
++struct ModFeature {
++    std::string package_id, package_version, id, name;
++    bool enabled = false;
++    std::vector<ModOption> options;
++    std::map<std::string, std::string> values;
++};
++
++std::string toml_string(const std::string& v) {
++    const std::string t = trim(v);
++    if (t.size() >= 2 && t.front() == '"') {
++        const auto end = t.find('"', 1);
++        return t.substr(1, end == std::string::npos ? std::string::npos : end - 1);
++    }
++    return t;
++}
++
++void scan_manifest(const fs::path& path, std::vector<ModFeature>& out) {
++    std::ifstream f(path);
++    std::string line, section, pkg, ver;
++    ModFeature* feat = nullptr;
++    ModOption* opt = nullptr;
++    std::string opt_feature;
++    std::vector<ModFeature> local;
++    struct PendingOption { std::string feature; ModOption opt; };
++    std::vector<PendingOption> options;
++    while (std::getline(f, line)) {
++        line = trim(line);
++        if (line.empty() || line[0] == '#') continue;
++        if (line[0] == '[') {
++            section = line;
++            if (line == "[[feature]]") { local.emplace_back(); feat = &local.back(); }
++            else if (line == "[[option]]") { options.push_back({}); opt = &options.back().opt; }
++            else if (line == "[[option.choice]]" && !options.empty()) options.back().opt.choices.emplace_back();
++            continue;
++        }
++        const auto eq = line.find('=');
++        if (eq == std::string::npos) continue;
++        const std::string k = trim(line.substr(0, eq)), v = toml_string(line.substr(eq + 1));
++        if (section.empty()) {
++            if (k == "id") pkg = v;
++            else if (k == "version") ver = v;
++        } else if (section == "[[feature]]" && feat) {
++            if (k == "id") feat->id = v;
++            else if (k == "name") feat->name = v;
++            else if (k == "default_enabled") feat->enabled = v == "true";
++        } else if (section == "[[option]]" && opt) {
++            if (k == "feature") options.back().feature = v;
++            else if (k == "id") opt->id = v;
++            else if (k == "label") opt->label = v;
++            else if (k == "default") opt->def = v;
++            else if (k == "type" && v != "choice") opt->id.clear(), options.back().feature.clear();
++        } else if (section == "[[option.choice]]" && !options.empty() &&
++                   !options.back().opt.choices.empty()) {
++            auto& c = options.back().opt.choices.back();
++            if (k == "value") c.value = v;
++            else if (k == "label") c.label = v;
++        }
++    }
++    for (auto& ft : local) {
++        if (ft.id.empty() || pkg.empty()) continue;
++        ft.package_id = pkg; ft.package_version = ver;
++        if (ft.name.empty()) ft.name = ft.id;
++        for (auto& po : options)
++            if (po.feature == ft.id && !po.opt.id.empty() && !po.opt.choices.empty())
++                ft.options.push_back(po.opt);
++        out.push_back(std::move(ft));
++    }
++}
++
++std::vector<ModFeature> load_mods(const fs::path& mods_dir) {
++    std::vector<ModFeature> features;
++    std::error_code ec;
++    const fs::path packages = mods_dir / "packages";
++    if (fs::is_directory(packages, ec)) {
++        for (auto& pkg : fs::directory_iterator(packages, ec)) {
++            // Newest version directory wins (lexicographic is fine for x.y.z here).
++            std::vector<fs::path> versions;
++            for (auto& v : fs::directory_iterator(pkg.path(), ec))
++                if (fs::is_regular_file(v.path() / "manifest.toml", ec)) versions.push_back(v.path());
++            if (versions.empty()) continue;
++            std::sort(versions.begin(), versions.end());
++            scan_manifest(versions.back() / "manifest.toml", features);
++        }
++    }
++    // Overlay the saved selections.
++    std::ifstream f(mods_dir / "state.toml");
++    std::string line, section, pkg, id;
++    ModFeature* cur = nullptr;
++    while (std::getline(f, line)) {
++        line = trim(line);
++        if (line.empty() || line[0] == '#') continue;
++        if (line[0] == '[') { section = line; if (line == "[[feature]]") { cur = nullptr; pkg.clear(); id.clear(); } continue; }
++        const auto eq = line.find('=');
++        if (eq == std::string::npos) continue;
++        const std::string k = trim(line.substr(0, eq)), v = toml_string(line.substr(eq + 1));
++        if (section == "[[feature]]") {
++            if (k == "package_id") pkg = v;
++            else if (k == "id") id = v;
++            if (!pkg.empty() && !id.empty() && !cur)
++                for (auto& ft : features) if (ft.package_id == pkg && ft.id == id) cur = &ft;
++            if (k == "enabled" && cur) cur->enabled = v == "true";
++            else if (k == "enabled" && !cur) {
++                // enabled may precede id; resolved below by re-scan is overkill,
++                // the launcher always writes package_id, id, enabled in order.
++            }
++        } else if (section == "[feature.values]" && cur) {
++            cur->values[k] = v;
++        }
++    }
++    return features;
++}
++
++bool save_mods(const fs::path& mods_dir, const std::vector<ModFeature>& features) {
++    std::error_code ec;
++    fs::create_directories(mods_dir, ec);
++    const fs::path tmp = mods_dir / "state.toml.kobo.tmp";
++    {
++        std::ofstream f(tmp, std::ios::trunc);
++        if (!f) return false;
++        f << "format_version = 1\n";
++        std::vector<std::string> seen;
++        for (auto& ft : features) {
++            if (std::find(seen.begin(), seen.end(), ft.package_id) != seen.end()) continue;
++            seen.push_back(ft.package_id);
++            f << "[[package]]\nid = \"" << ft.package_id << "\"\nversion = \"" << ft.package_version << "\"\n";
++        }
++        for (auto& ft : features) {
++            f << "[[feature]]\npackage_id = \"" << ft.package_id << "\"\nid = \"" << ft.id
++              << "\"\nenabled = " << (ft.enabled ? "true" : "false") << "\n";
++            if (!ft.values.empty()) {
++                f << "[feature.values]\n";
++                for (auto& [k, v] : ft.values) f << k << " = \"" << v << "\"\n";
++            }
++        }
++    }
++    fs::rename(tmp, mods_dir / "state.toml", ec);
++    ::sync();
++    return !ec;
++}
++
++// ---------------------------------------------------------------- input
++struct Contact { bool active = false; int x = 0, y = 0; int pointer = 0; bool game = false; int view_x = 0, view_y = 0; };
++constexpr int kSlots = 10;
++
++struct Button { int x, y, w, h; uint16_t mask; const char* label; int action; };
++enum Action { ActKey = 0, ActMenu = 1, ActTurbo = 2 };
++
++// GBA KEYINPUT bits.
++constexpr uint16_t KA = 1 << 0, KB = 1 << 1, KSel = 1 << 2, KSta = 1 << 3, KRight = 1 << 4,
++                   KLeft = 1 << 5, KUp = 1 << 6, KDown = 1 << 7, KR = 1 << 8, KL = 1 << 9;
++
++struct Backend {
++    fs::path dir;
++    Settings s;
++    int fbfd = -1;
++    FBInkConfig cfg{};
++    FBInkState st{};
++    bool color_panel = false;
++    int native_w = 0, native_h = 0;   // portrait (canonical rota 0) panel size
++    int view_w = 0, view_h = 0;       // current rotated view
++    int width = 240, height = 160;    // guest surface
++    // Layout in view pixels.
++    int gx = 0, gy = 0, gw = 0, gh = 0;
++    std::vector<Button> buttons;
++    // Frame state.
++    std::vector<uint8_t> last;        // last pushed guest frame (rgb888)
++    std::vector<uint8_t> pending;     // newest guest frame
++    bool have_pending = false, force_full = true;
++    int partials = 0;
++    std::chrono::steady_clock::time_point last_push{};
++    std::vector<uint8_t> out;         // scaled output scratch
++    uint8_t sat_lut[256]{}, con_lut[256]{};
++    // Input.
++    std::vector<int> touch_fds, key_fds;
++    int abs_max_x = 0, abs_max_y = 0;
++    Contact contacts[kSlots];
++    int slot = 0, next_pointer = 1;
++    bool st_touch = false; int st_x = 0, st_y = 0;  // single-touch fallback
++    uint16_t pad_keys = 0;            // pressed mask (active-high)
++    bool turbo = false;
++    bool menu_requested = false;
++    bool quit = false;
++    // Touch policy.
++    bool touch_policy = false;
++    uint32_t touch_claims = 0;
++    uint32_t margin_l = 0, margin_r = 0, margin_t = 0, margin_b = 0;
++    // Pending events produced by the menu.
++    int save_slot = 0, load_slot = 0;
++    int frames = 0; std::chrono::steady_clock::time_point fps_t0{}; float measured_fps = 0;
++};
++
++Backend* B(void* p) { return static_cast<Backend*>(p); }
++std::atomic<bool> g_settings_menu_requested{false};
++
++uint32_t now_ms() {
++    return uint32_t(std::chrono::duration_cast<std::chrono::milliseconds>(
++        std::chrono::steady_clock::now().time_since_epoch()).count());
++}
++
++void build_color_luts(Backend& b) {
++    for (int i = 0; i < 256; ++i) {
++        const int c = int(std::lround((i - 128) * (b.s.contrast / 100.0) + 128));
++        b.con_lut[i] = uint8_t(std::clamp(c, 0, 255));
++        b.sat_lut[i] = uint8_t(i);
++    }
++}
++
++// ---------------------------------------------------------------- panel
++bool apply_rotation(Backend& b) {
++    uint32_t canonical = 0;
++    if (b.s.orientation == Orientation::Landscape) canonical = 1;
++    else if (b.s.orientation == Orientation::LandscapeFlipped) canonical = 3;
++    const uint32_t native = fbink_rota_canonical_to_native(canonical);
++    if (fbink_set_fb_info(b.fbfd, native, KEEP_CURRENT_BITDEPTH, KEEP_CURRENT_GRAYSCALE, &b.cfg) < 0)
++        std::fprintf(stderr, "host_kobo: rotation %u not applied\n", canonical);
++    fbink_reinit(b.fbfd, &b.cfg);
++    fbink_get_state(&b.cfg, &b.st);
++    b.view_w = int(b.st.view_width);
++    b.view_h = int(b.st.view_height);
++    return b.view_w > 0 && b.view_h > 0;
++}
++
++void layout(Backend& b) {
++    const bool portrait = b.view_h >= b.view_w;
++    int avail_w = b.view_w, avail_h = b.view_h;
++    int top = 0, left = 0;
++    if (portrait) {
++        avail_h = b.view_h * 58 / 100;       // controls take the bottom part
++        top = b.view_h / 40;
++    } else {
++        avail_w = b.view_w * 66 / 100;        // controls on both sides
++        left = (b.view_w - avail_w) / 2;
++    }
++    double sc = std::min(double(avail_w) / b.width, double(avail_h - top) / b.height);
++    if (b.s.integer_scale) sc = std::max(1.0, std::floor(sc));
++    b.gw = int(b.width * sc); b.gh = int(b.height * sc);
++    b.gx = left + (avail_w - b.gw) / 2;
++    b.gy = portrait ? top : (b.view_h - b.gh) / 2;
++
++    // On-screen pad.
++    b.buttons.clear();
++    const int u = std::min(b.view_w, b.view_h) / 9;   // unit size
++    auto add = [&](int x, int y, int w, int h, uint16_t m, const char* l, int act = ActKey) {
++        b.buttons.push_back({x, y, w, h, m, l, act});
++    };
++    int dcx, dcy, acx, acy, shoulder_y, ss_y, ss_cx;
++    if (portrait) {
++        const int area_top = b.gy + b.gh + u / 2;
++        const int area_h = b.view_h - area_top;
++        dcx = b.view_w / 4; dcy = area_top + area_h * 55 / 100;
++        acx = b.view_w * 3 / 4; acy = dcy;
++        shoulder_y = area_top;
++        ss_y = b.view_h - u - u / 3; ss_cx = b.view_w / 2;
++        add(u / 3, shoulder_y, u * 2, u, KL, "L");
++        add(b.view_w - u / 3 - u * 2, shoulder_y, u * 2, u, KR, "R");
++        add(b.view_w / 2 - u, shoulder_y, u * 2, u, 0, "MENU", ActMenu);
++    } else {
++        const int side = b.gx;
++        dcx = side / 2; dcy = b.view_h * 60 / 100;
++        acx = b.view_w - side / 2; acy = dcy;
++        shoulder_y = u / 3;
++        ss_y = b.view_h - u - u / 3; ss_cx = b.view_w / 2;
++        add(side / 2 - u, shoulder_y, u * 2, u, KL, "L");
++        add(b.view_w - side / 2 - u, shoulder_y, u * 2, u, KR, "R");
++        add(side / 2 - u, shoulder_y + u + u / 3, u * 2, u * 3 / 4, 0, "MENU", ActMenu);
++        add(b.view_w - side / 2 - u, shoulder_y + u + u / 3, u * 2, u * 3 / 4, 0, "FFWD", ActTurbo);
++    }
++    // D-pad: 3x3 grid, diagonals press two directions.
++    const int c = u;
++    for (int gy = -1; gy <= 1; ++gy)
++        for (int gx = -1; gx <= 1; ++gx) {
++            if (!gx && !gy) continue;
++            uint16_t m = 0;
++            if (gx < 0) m |= KLeft;
++            if (gx > 0) m |= KRight;
++            if (gy < 0) m |= KUp;
++            if (gy > 0) m |= KDown;
++            const char* l = (gx == 0 && gy < 0) ? "^" : (gx == 0 && gy > 0) ? "v"
++                          : (gy == 0 && gx < 0) ? "<" : (gy == 0 && gx > 0) ? ">" : "";
++            add(dcx - c / 2 + gx * c, dcy - c / 2 + gy * c, c, c, m, l);
++        }
++    add(acx + c / 4, acy - c - c / 4, c + c / 4, c + c / 4, KA, "A");
++    add(acx - c - c / 2, acy, c + c / 4, c + c / 4, KB, "B");
++    add(ss_cx - c * 2 - c / 4, ss_y, c * 2, c * 3 / 4, KSel, "SELECT");
++    add(ss_cx + c / 4, ss_y, c * 2, c * 3 / 4, KSta, "START");
++}
++
++void print_at(Backend& b, int x, int y, const char* text, int mult, bool inverted = false) {
++    FBInkConfig c = b.cfg;
++    c.row = 0; c.col = 0;
++    c.hoffset = short(x); c.voffset = short(y);
++    c.fontmult = uint8_t(std::max(1, mult));
++    c.is_bgless = true; c.is_inverted = inverted;
++    c.no_refresh = true;
++    fbink_print(b.fbfd, text, &c);
++}
++
++void fill(Backend& b, int x, int y, int w, int h, uint8_t gray) {
++    if (w <= 0 || h <= 0) return;
++    FBInkRect r{uint16_t(std::max(0, x)), uint16_t(std::max(0, y)), uint16_t(w), uint16_t(h)};
++    fbink_fill_rect_gray(b.fbfd, &b.cfg, &r, true, gray);
++}
++
++void refresh_rect(Backend& b, int x, int y, int w, int h, uint32_t wfm, bool flash) {
++    FBInkConfig c = b.cfg;
++    c.wfm_mode = uint8_t(wfm);
++    c.is_flashing = flash;
++    c.dithering_mode = b.s.dither ? HWD_ORDERED : HWD_PASSTHROUGH;
++    fbink_refresh(b.fbfd, uint32_t(std::max(0, y)), uint32_t(std::max(0, x)),
++                  uint32_t(std::max(1, w)), uint32_t(std::max(1, h)), &c);
++}
++
++uint32_t quality_wfm(const Backend& b) {
++    return (b.s.color && b.color_panel) ? WFM_GCC16 : WFM_GC16;
++}
++uint32_t motion_wfm(const Backend& b) {
++    switch (b.s.refresh) {
++    case Refresh::Fast: return WFM_A2;
++    case Refresh::Balanced: return (b.s.color && b.color_panel) ? WFM_GLRC16 : WFM_DU;
++    default: return quality_wfm(b);
++    }
++}
++
++void draw_chrome(Backend& b) {
++    FBInkConfig c = b.cfg;
++    fbink_cls(b.fbfd, &c, nullptr, false);  // full white + flash
++    const int font_mult = std::max(2, std::min(b.view_w, b.view_h) / 300);
++    for (const Button& bt : b.buttons) {
++        fill(b, bt.x, bt.y, bt.w, bt.h, 0x30);
++        fill(b, bt.x + 4, bt.y + 4, bt.w - 8, bt.h - 8, 0xEE);
++        const int len = int(std::strlen(bt.label));
++        if (!len) continue;
++        const int tw = len * 8 * font_mult, th = 8 * font_mult;
++        print_at(b, bt.x + (bt.w - tw) / 2, bt.y + (bt.h - th) / 2, bt.label, font_mult);
++    }
++    fill(b, b.gx - 3, b.gy - 3, b.gw + 6, b.gh + 6, 0x00);
++    refresh_rect(b, 0, 0, b.view_w, b.view_h, WFM_GC16, true);
++    b.force_full = true;
++}
++
++// Scale `src` (guest rgb888) rows [y0,y1) x [x0,x1) into the panel rect and push.
++void push_frame(Backend& b, const uint8_t* src, int x0, int y0, int x1, int y1, bool full) {
++    // Destination rect in view pixels.
++    const int dx0 = b.gx + x0 * b.gw / b.width, dx1 = b.gx + x1 * b.gw / b.width;
++    const int dy0 = b.gy + y0 * b.gh / b.height, dy1 = b.gy + y1 * b.gh / b.height;
++    const int dw = dx1 - dx0, dh = dy1 - dy0;
++    if (dw <= 0 || dh <= 0) return;
++    const bool color = b.s.color && b.color_panel;
++    const int comps = color ? 3 : 1;
++    b.out.resize(size_t(dw) * dh * comps);
++    static const uint8_t bayer[4][4] = {{0, 8, 2, 10}, {12, 4, 14, 6}, {3, 11, 1, 9}, {15, 7, 13, 5}};
++    std::vector<int> sx(dw);
++    for (int x = 0; x < dw; ++x) sx[x] = std::min(b.width - 1, (dx0 + x - b.gx) * b.width / b.gw);
++    const int sat = b.s.saturation;
++    for (int y = 0; y < dh; ++y) {
++        const int sy = std::min(b.height - 1, (dy0 + y - b.gy) * b.height / b.gh);
++        const uint8_t* row = src + size_t(sy) * b.width * 3;
++        uint8_t* o = b.out.data() + size_t(y) * dw * comps;
++        for (int x = 0; x < dw; ++x) {
++            const uint8_t* p = row + sx[x] * 3;
++            int r = b.con_lut[p[0]], g = b.con_lut[p[1]], bl = b.con_lut[p[2]];
++            const int luma = (r * 77 + g * 150 + bl * 29) >> 8;
++            if (color) {
++                r = std::clamp(luma + (r - luma) * sat / 100, 0, 255);
++                g = std::clamp(luma + (g - luma) * sat / 100, 0, 255);
++                bl = std::clamp(luma + (bl - luma) * sat / 100, 0, 255);
++                o[x * 3] = uint8_t(r); o[x * 3 + 1] = uint8_t(g); o[x * 3 + 2] = uint8_t(bl);
++            } else {
++                int v = luma;
++                if (b.s.dither) {
++                    // 16 panel levels: quantise with a 4x4 ordered threshold.
++                    const int t = bayer[(dy0 + y) & 3][(dx0 + x) & 3];
++                    v = std::clamp((v * 15 + t * 16) / 255, 0, 15) * 17;
++                }
++                o[x] = uint8_t(v);
++            }
++        }
++    }
++    FBInkConfig c = b.cfg;
++    c.no_refresh = true;
++    fbink_print_raw_data(b.fbfd, b.out.data(), dw, dh, b.out.size(), short(dx0), short(dy0), &c);
++    if (full) refresh_rect(b, b.gx, b.gy, b.gw, b.gh, quality_wfm(b), true);
++    else refresh_rect(b, dx0, dy0, dw, dh, motion_wfm(b), false);
++}
++
++void maybe_push(Backend& b, bool force) {
++    if (!b.have_pending) return;
++    const auto now = std::chrono::steady_clock::now();
++    const auto min_gap = std::chrono::milliseconds(1000 / std::max(1, b.s.fps));
++    if (!force && now - b.last_push < min_gap) return;
++    const size_t bytes = size_t(b.width) * b.height * 3;
++    bool full = b.force_full || b.last.size() != bytes;
++    int x0 = 0, y0 = 0, x1 = b.width, y1 = b.height;
++    if (!full) {
++        // Dirty bounding box.
++        x0 = b.width; y0 = b.height; x1 = 0; y1 = 0;
++        for (int y = 0; y < b.height; ++y) {
++            const uint8_t* p = b.pending.data() + size_t(y) * b.width * 3;
++            const uint8_t* q = b.last.data() + size_t(y) * b.width * 3;
++            if (!std::memcmp(p, q, size_t(b.width) * 3)) continue;
++            y0 = std::min(y0, y); y1 = y + 1;
++            int l = 0; while (l < b.width && !std::memcmp(p + l * 3, q + l * 3, 3)) ++l;
++            int r = b.width; while (r > l && !std::memcmp(p + (r - 1) * 3, q + (r - 1) * 3, 3)) --r;
++            x0 = std::min(x0, l); x1 = std::max(x1, r);
++        }
++        if (x1 <= x0) { b.have_pending = false; return; }
++        if (b.s.full_every > 0 && ++b.partials >= b.s.full_every) full = true;
++    }
++    if (full) { x0 = 0; y0 = 0; x1 = b.width; y1 = b.height; b.partials = 0; }
++    push_frame(b, b.pending.data(), x0, y0, x1, y1, full);
++    b.last = b.pending;
++    b.force_full = false;
++    b.have_pending = false;
++    b.last_push = now;
++    if (b.s.show_fps) {
++        ++b.frames;
++        const float dt = std::chrono::duration<float>(now - b.fps_t0).count();
++        if (dt >= 2.0f) {
++            b.measured_fps = b.frames / dt; b.frames = 0; b.fps_t0 = now;
++            char t[32]; std::snprintf(t, sizeof t, "%4.1f fps", b.measured_fps);
++            fill(b, 0, 0, 8 * 2 * 9, 8 * 2, 0xFF);
++            print_at(b, 0, 0, t, 2);
++            refresh_rect(b, 0, 0, 8 * 2 * 9, 8 * 2, WFM_DU, false);
++        }
++    }
++}
++
++// ---------------------------------------------------------------- evdev
++bool test_bit(const unsigned long* bits, int bit) {
++    return (bits[bit / (8 * sizeof(long))] >> (bit % (8 * sizeof(long)))) & 1;
++}
++
++void open_inputs(Backend& b) {
++    DIR* d = opendir("/dev/input");
++    if (!d) return;
++    while (dirent* e = readdir(d)) {
++        if (std::strncmp(e->d_name, "event", 5)) continue;
++        const std::string path = std::string("/dev/input/") + e->d_name;
++        const int fd = ::open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
++        if (fd < 0) continue;
++        unsigned long abs_bits[(ABS_MAX + 8 * sizeof(long)) / (8 * sizeof(long))] = {};
++        unsigned long key_bits[(KEY_MAX + 8 * sizeof(long)) / (8 * sizeof(long))] = {};
++        ioctl(fd, EVIOCGBIT(EV_ABS, sizeof abs_bits), abs_bits);
++        ioctl(fd, EVIOCGBIT(EV_KEY, sizeof key_bits), key_bits);
++        const bool mt = test_bit(abs_bits, ABS_MT_POSITION_X);
++        const bool st = test_bit(abs_bits, ABS_X);
++        if (mt || st) {
++            input_absinfo ix{}, iy{};
++            ioctl(fd, EVIOCGABS(mt ? ABS_MT_POSITION_X : ABS_X), &ix);
++            ioctl(fd, EVIOCGABS(mt ? ABS_MT_POSITION_Y : ABS_Y), &iy);
++            b.abs_max_x = std::max(b.abs_max_x, ix.maximum);
++            b.abs_max_y = std::max(b.abs_max_y, iy.maximum);
++            ioctl(fd, EVIOCGRAB, 1);
++            b.touch_fds.push_back(fd);
++            std::fprintf(stderr, "host_kobo: touch %s max=%d,%d mt=%d\n", path.c_str(), ix.maximum, iy.maximum, mt);
++        } else if (test_bit(key_bits, KEY_POWER) || test_bit(key_bits, KEY_PAGEUP) ||
++                   test_bit(key_bits, KEY_PAGEDOWN) || test_bit(key_bits, KEY_F23)) {
++            b.key_fds.push_back(fd);
++        } else {
++            ::close(fd);
++        }
++    }
++    closedir(d);
++}
++
++// Raw touch -> current view pixels.
++void map_touch(const Backend& b, int rx, int ry, int& vx, int& vy) {
++    const bool swap = b.s.touch_swap >= 0 ? b.s.touch_swap : b.st.touch_swap_axes;
++    const bool mx = b.s.touch_mirror_x >= 0 ? b.s.touch_mirror_x : b.st.touch_mirror_x;
++    const bool my = b.s.touch_mirror_y >= 0 ? b.s.touch_mirror_y : b.st.touch_mirror_y;
++    int maxx = b.abs_max_x, maxy = b.abs_max_y;
++    if (swap) { std::swap(rx, ry); std::swap(maxx, maxy); }
++    if (mx) rx = maxx - rx;
++    if (my) ry = maxy - ry;
++    // Portrait panel coordinates.
++    const int px = maxx > 0 ? rx * b.native_w / (maxx + 1) : rx;
++    const int py = maxy > 0 ? ry * b.native_h / (maxy + 1) : ry;
++    Orientation o = b.s.orientation;
++    if (b.s.touch_flip_landscape && o != Orientation::Portrait)
++        o = o == Orientation::Landscape ? Orientation::LandscapeFlipped : Orientation::Landscape;
++    switch (o) {
++    case Orientation::Portrait: vx = px; vy = py; break;
++    case Orientation::Landscape: vx = py; vy = b.native_w - 1 - px; break;
++    case Orientation::LandscapeFlipped: vx = b.native_h - 1 - py; vy = px; break;
++    }
++}
++
++const Button* hit(const Backend& b, int x, int y) {
++    // Generous hit boxes: a finger is wider than a drawn edge.
++    const int slop = std::min(b.view_w, b.view_h) / 60;
++    for (const Button& bt : b.buttons)
++        if (x >= bt.x - slop && x < bt.x + bt.w + slop && y >= bt.y - slop && y < bt.y + bt.h + slop)
++            return &bt;
++    return nullptr;
++}
++
++bool in_game(const Backend& b, int x, int y) {
++    return x >= b.gx && x < b.gx + b.gw && y >= b.gy && y < b.gy + b.gh;
++}
++
++void submit_touch(Backend& b, Contact& c, TouchPhase phase) {
++    if (!b.touch_policy) return;
++    TouchEvent e;
++    e.t_ms = touch_clock_ms(); e.pointer = c.pointer; e.phase = phase;
++    e.source = TouchSource::Finger;
++    e.drawable_x = float(c.x); e.drawable_y = float(c.y);
++    const PresentationLayout lay{b.gx, b.gy, b.gw, b.gh, 0};
++    e.in_view = presentation_point_to_logical(lay, b.width, b.height, e.drawable_x, e.drawable_y,
++                                              &e.view_x, &e.view_y);
++    TouchHub::instance().submit(e);
++}
++
++// Called at every SYN_REPORT with the contact table settled.
++void settle_contacts(Backend& b, bool prev_active[kSlots]) {
++    uint16_t keys = 0;
++    bool turbo = false;
++    for (int i = 0; i < kSlots; ++i) {
++        Contact& c = b.contacts[i];
++        if (c.active && !prev_active[i]) {
++            c.pointer = b.next_pointer++;
++            c.game = in_game(b, c.x, c.y);
++            if (c.game) submit_touch(b, c, TouchPhase::Down);
++            else if (const Button* bt = hit(b, c.x, c.y)) {
++                if (bt->action == ActMenu) b.menu_requested = true;
++            }
++        } else if (c.active && c.game) {
++            submit_touch(b, c, TouchPhase::Move);
++        } else if (!c.active && prev_active[i] && c.game) {
++            submit_touch(b, c, TouchPhase::Up);
++            c.game = false;
++        }
++        if (c.active && !c.game)
++            if (const Button* bt = hit(b, c.x, c.y)) {
++                if (bt->action == ActKey) keys |= bt->mask;
++                else if (bt->action == ActTurbo) turbo = true;
++            }
++    }
++    b.pad_keys = keys;
++    b.turbo = turbo;
++}
++
++void drain_inputs(Backend& b) {
++    input_event ev[64];
++    for (int fd : b.touch_fds) {
++        bool prev[kSlots];
++        for (int i = 0; i < kSlots; ++i) prev[i] = b.contacts[i].active;
++        ssize_t n;
++        while ((n = ::read(fd, ev, sizeof ev)) > 0) {
++            for (ssize_t i = 0; i < n / ssize_t(sizeof(input_event)); ++i) {
++                const input_event& e = ev[i];
++                Contact& c = b.contacts[std::clamp(b.slot, 0, kSlots - 1)];
++                if (e.type == EV_ABS) {
++                    switch (e.code) {
++                    case ABS_MT_SLOT: b.slot = e.value; break;
++                    case ABS_MT_TRACKING_ID: c.active = e.value >= 0; break;
++                    case ABS_MT_POSITION_X: c.view_x = e.value; c.active = true; break;
++                    case ABS_MT_POSITION_Y: c.view_y = e.value; c.active = true; break;
++                    case ABS_X: b.st_x = e.value; break;
++                    case ABS_Y: b.st_y = e.value; break;
++                    default: break;
++                    }
++                } else if (e.type == EV_KEY && e.code == BTN_TOUCH) {
++                    b.st_touch = e.value != 0;
++                    if (!e.value) for (auto& cc : b.contacts) cc.active = false;  // non-B panels
++                } else if (e.type == EV_SYN && e.code == SYN_REPORT) {
++                    // view_x/view_y hold RAW values until here.
++                    for (auto& cc : b.contacts)
++                        if (cc.active) map_touch(b, cc.view_x, cc.view_y, cc.x, cc.y);
++                    if (b.st_touch && !b.contacts[0].active && b.touch_fds.size() && b.abs_max_x) {
++                        Contact& c0 = b.contacts[0];
++                        c0.active = true;
++                        map_touch(b, b.st_x, b.st_y, c0.x, c0.y);
++                    }
++                    settle_contacts(b, prev);
++                    for (int k = 0; k < kSlots; ++k) prev[k] = b.contacts[k].active;
++                }
++            }
++        }
++    }
++    for (int fd : b.key_fds) {
++        ssize_t n;
++        while ((n = ::read(fd, ev, sizeof ev)) > 0)
++            for (ssize_t i = 0; i < n / ssize_t(sizeof(input_event)); ++i) {
++                const input_event& e = ev[i];
++                if (e.type != EV_KEY || e.value != 1) continue;
++                if (e.code == KEY_POWER) b.menu_requested = true;
++            }
++    }
++}
++
++// Blocking: next tap position in view pixels (or false when quitting).
++bool wait_tap(Backend& b, int& x, int& y) {
++    for (auto& c : b.contacts) c.active = false;
++    bool was_down = false;
++    int lx = 0, ly = 0;
++    for (;;) {
++        input_event ev[64];
++        for (int fd : b.touch_fds) {
++            ssize_t n;
++            while ((n = ::read(fd, ev, sizeof ev)) > 0)
++                for (ssize_t i = 0; i < n / ssize_t(sizeof(input_event)); ++i) {
++                    const input_event& e = ev[i];
++                    Contact& c = b.contacts[0];
++                    if (e.type == EV_ABS) {
++                        if (e.code == ABS_MT_SLOT) b.slot = e.value;
++                        if (b.slot != 0) continue;
++                        if (e.code == ABS_MT_TRACKING_ID) c.active = e.value >= 0;
++                        else if (e.code == ABS_MT_POSITION_X || e.code == ABS_X) { c.view_x = e.value; c.active = true; }
++                        else if (e.code == ABS_MT_POSITION_Y || e.code == ABS_Y) { c.view_y = e.value; c.active = true; }
++                    } else if (e.type == EV_KEY && e.code == BTN_TOUCH && !e.value) {
++                        c.active = false;
++                    } else if (e.type == EV_SYN && e.code == SYN_REPORT) {
++                        if (c.active) { map_touch(b, c.view_x, c.view_y, lx, ly); was_down = true; }
++                        else if (was_down) { x = lx; y = ly; b.slot = 0; return true; }
++                    }
++                }
++        }
++        for (int fd : b.key_fds) {
++            ssize_t n;
++            while ((n = ::read(fd, ev, sizeof ev)) > 0)
++                for (ssize_t i = 0; i < n / ssize_t(sizeof(input_event)); ++i)
++                    if (ev[i].type == EV_KEY && ev[i].code == KEY_POWER && ev[i].value == 1) {
++                        x = -1; y = -1; return true;   // power = back
++                    }
++        }
++        std::this_thread::sleep_for(std::chrono::milliseconds(15));
++    }
++}
++
++// ---------------------------------------------------------------- menu
++struct MenuItem { std::string label; int id; };
++
++// Draws a full-screen list; returns the tapped item id, or -1 for back.
++int run_list(Backend& b, const std::string& title, const std::vector<MenuItem>& items) {
++    FBInkConfig c = b.cfg;
++    fbink_cls(b.fbfd, &c, nullptr, false);
++    const int mult = std::max(2, std::min(b.view_w, b.view_h) / 340);
++    const int row_h = 8 * mult * 2 + 8 * mult;
++    const int margin = 8 * mult * 2;
++    print_at(b, margin, margin, title.c_str(), mult + 1);
++    const int list_top = margin * 2 + 8 * (mult + 1);
++    for (size_t i = 0; i < items.size(); ++i) {
++        const int y = list_top + int(i) * row_h;
++        fill(b, margin, y + row_h - 3, b.view_w - margin * 2, 2, 0x80);
++        print_at(b, margin, y + (row_h - 8 * mult) / 2, items[i].label.c_str(), mult);
++    }
++    refresh_rect(b, 0, 0, b.view_w, b.view_h, WFM_GC16, true);
++    for (;;) {
++        int x, y;
++        if (!wait_tap(b, x, y)) return -1;
++        if (x < 0) return -1;
++        const int idx = (y - list_top) / row_h;
++        if (y >= list_top && idx >= 0 && idx < int(items.size())) {
++            const int ry = list_top + idx * row_h;
++            fill(b, margin, ry, b.view_w - margin * 2, row_h - 4, 0x00);
++            refresh_rect(b, margin, ry, b.view_w - margin * 2, row_h - 4, WFM_DU, false);
++            return items[idx].id;
++        }
++    }
++}
++
++std::string on_off(bool v) { return v ? "ON" : "OFF"; }
++
++void mods_menu(Backend& b, bool& restart) {
++    const fs::path mods_dir = b.dir / "mods";
++    std::vector<ModFeature> features = load_mods(mods_dir);
++    bool dirty = false;
++    for (;;) {
++        std::vector<MenuItem> items;
++        items.push_back({"< Back", 0});
++        if (features.empty()) items.push_back({"(no mods installed in mods/packages)", -2});
++        for (size_t i = 0; i < features.size(); ++i) {
++            const auto& f = features[i];
++            items.push_back({"[" + std::string(f.enabled ? "x" : " ") + "] " + f.name, int(1000 + i * 100)});
++            for (size_t j = 0; j < f.options.size(); ++j) {
++                const auto& o = f.options[j];
++                auto it = f.values.find(o.id);
++                const std::string cur = it != f.values.end() ? it->second : o.def;
++                std::string label = cur;
++                for (auto& ch : o.choices) if (ch.value == cur && !ch.label.empty()) label = ch.label;
++                items.push_back({"     " + (o.label.empty() ? o.id : o.label) + ": " + label,
++                                 int(1000 + i * 100 + 1 + j)});
++            }
++        }
++        if (dirty) items.push_back({"Save & restart game", 1});
++        const int id = run_list(b, "Mods", items);
++        if (id <= 0) break;
++        if (id == 1) { save_mods(mods_dir, features); restart = true; return; }
++        if (id < 1000) continue;
++        const size_t fi = size_t(id - 1000) / 100, oj = size_t(id - 1000) % 100;
++        if (fi >= features.size()) continue;
++        auto& f = features[fi];
++        if (oj == 0) f.enabled = !f.enabled;
++        else if (oj - 1 < f.options.size()) {
++            const auto& o = f.options[oj - 1];
++            auto it = f.values.find(o.id);
++            const std::string cur = it != f.values.end() ? it->second : o.def;
++            size_t k = 0;
++            for (; k < o.choices.size(); ++k) if (o.choices[k].value == cur) break;
++            f.values[o.id] = o.choices[(k + 1) % o.choices.size()].value;
++        }
++        dirty = true;
++    }
++    if (dirty) save_mods(mods_dir, features);  // takes effect next launch
++}
++
++// Returns true when the game must quit (restart is signalled by a marker file).
++void run_menu(Backend& b) {
++    TouchHub::instance().cancel_all(touch_clock_ms());
++    for (auto& c : b.contacts) c.active = false;
++    b.pad_keys = 0; b.turbo = false;
++    const Settings before = b.s;
++    bool restart = false;
++    for (;;) {
++        std::vector<MenuItem> items = {
++            {"Resume", 1},
++            {"Color: " + std::string(b.color_panel ? on_off(b.s.color) : "N/A (B/W panel)"), 2},
++            {std::string("Orientation: ") + orientation_name(b.s.orientation), 3},
++            {std::string("Refresh: ") + refresh_name(b.s.refresh), 4},
++            {"Dither: " + on_off(b.s.dither), 5},
++            {std::string("Scale: ") + (b.s.integer_scale ? "integer" : "fit"), 6},
++            {"Panel FPS cap: " + std::to_string(b.s.fps), 7},
++            {"Saturation: " + std::to_string(b.s.saturation) + "%", 8},
++            {"Show FPS: " + on_off(b.s.show_fps), 9},
++            {"Save state (slot 1)", 10},
++            {"Load state (slot 1)", 11},
++            {"Mods...", 12},
++            {"Quit to Kobo", 13},
++        };
++        const int id = run_list(b, "EmeraldRecomp", items);
++        if (id == -1 || id == 1) break;
++        switch (id) {
++        case 2: if (b.color_panel) b.s.color = !b.s.color; break;
++        case 3: b.s.orientation = Orientation((int(b.s.orientation) + 1) % 3); break;
++        case 4: b.s.refresh = Refresh((int(b.s.refresh) + 1) % 3); break;
++        case 5: b.s.dither = !b.s.dither; break;
++        case 6: b.s.integer_scale = !b.s.integer_scale; break;
++        case 7: { static const int steps[] = {4, 6, 8, 12, 20, 30};
++                  int k = 0; while (k < 6 && steps[k] <= b.s.fps) ++k; b.s.fps = steps[k % 6]; } break;
++        case 8: b.s.saturation = b.s.saturation >= 200 ? 100 : b.s.saturation + 20; break;
++        case 9: b.s.show_fps = !b.s.show_fps; break;
++        case 10: b.save_slot = 1; goto done;
++        case 11: b.load_slot = 1; goto done;
++        case 12: mods_menu(b, restart); if (restart) goto done; break;
++        case 13: b.quit = true; goto done;
++        }
++        if (b.s.orientation != before.orientation) {
++            // Rotate now so the menu itself follows.
++            apply_rotation(b);
++        }
++    }
++done:
++    if (restart) {
++        std::ofstream(b.dir / ".restart") << "mods\n";
++        b.quit = true;
++    }
++    save_settings(b.dir / "kobo.ini", b.s);
++    build_color_luts(b);
++    if (b.s.orientation != before.orientation) apply_rotation(b);
++    layout(b);
++    draw_chrome(b);
++    b.last.clear();
++    b.have_pending = !b.pending.empty();
++    maybe_push(b, true);
++}
++
++} // namespace
++
++// ================================================================ HostWindow
++HostWindow::HostWindow() = default;
++HostWindow::~HostWindow() { close(); }
++bool HostWindow::is_available() { return true; }
++void HostWindow::report_graphics_error(const char* reason) {
++    std::fprintf(stderr, "host_kobo: graphics error: %s\n", reason ? reason : "?");
++}
++
++bool HostWindow::open(int, int w, int h, const char*, const char*, bool, bool, bool, bool, int) {
++    close();
++    auto* b = new Backend();
++    b->width = w; b->height = h;
++    char exe[4096] = {};
++    const ssize_t n = ::readlink("/proc/self/exe", exe, sizeof exe - 1);
++    b->dir = n > 0 ? fs::path(std::string(exe, size_t(n))).parent_path() : fs::current_path();
++    if (const char* d = std::getenv("EMERALD_KOBO_DIR")) b->dir = d;
++    load_settings(b->dir / "kobo.ini", b->s);
++    if (!fs::exists(b->dir / "kobo.ini")) save_settings(b->dir / "kobo.ini", b->s);
++
++    b->cfg.is_quiet = true;
++    b->fbfd = fbink_open();
++    if (b->fbfd < 0 || fbink_init(b->fbfd, &b->cfg) < 0) {
++        std::fprintf(stderr, "host_kobo: FBInk init failed (%s)\n", std::strerror(errno));
++        delete b;
++        return false;
++    }
++    fbink_get_state(&b->cfg, &b->st);
++    b->color_panel = b->st.has_color_panel;
++    if (!b->color_panel) b->s.color = false;
++    // Portrait panel size, independent of the rotation we will pick.
++    b->native_w = int(std::min(b->st.screen_width, b->st.screen_height));
++    b->native_h = int(std::max(b->st.screen_width, b->st.screen_height));
++    std::fprintf(stderr, "host_kobo: %s (%s) %dx%d bpp=%u color=%d\n", b->st.device_name,
++                 b->st.device_codename, b->native_w, b->native_h, b->st.bpp, int(b->color_panel));
++    build_color_luts(*b);
++    apply_rotation(*b);
++    layout(*b);
++    open_inputs(*b);
++    if (b->touch_fds.empty()) std::fprintf(stderr, "host_kobo: WARNING no touchscreen found\n");
++    draw_chrome(*b);
++    b->fps_t0 = std::chrono::steady_clock::now();
++    impl_ = b; open_ = true;
++    return true;
++}
++
++void HostWindow::close() {
++    if (!impl_) return;
++    auto* b = B(impl_);
++    TouchHub::instance().cancel_all(touch_clock_ms());
++    for (int fd : b->touch_fds) { ioctl(fd, EVIOCGRAB, 0); ::close(fd); }
++    for (int fd : b->key_fds) ::close(fd);
++    if (b->fbfd >= 0) {
++        FBInkConfig c = b->cfg;
++        fbink_cls(b->fbfd, &c, nullptr, false);
++        // Leave the panel in its boot rotation for Nickel.
++        fbink_set_fb_info(b->fbfd, fbink_rota_canonical_to_native(0), KEEP_CURRENT_BITDEPTH,
++                          KEEP_CURRENT_GRAYSCALE, &b->cfg);
++        fbink_close(b->fbfd);
++    }
++    delete b;
++    impl_ = nullptr; open_ = false;
++}
++
++void HostWindow::set_title(const char*) {}
++
++bool HostWindow::set_surface_size(int w, int h) {
++    if (!impl_ || w <= 0 || h <= 0) return false;
++    auto& b = *B(impl_);
++    if (w == b.width && h == b.height) return true;
++    b.width = w; b.height = h;
++    b.last.clear();
++    layout(b);
++    draw_chrome(b);
++    return true;
++}
++bool HostWindow::drawable_size(int* w, int* h) const {
++    if (!impl_ || !w || !h) return false;
++    // Report the space the game may fill so adaptive-view mods widen correctly.
++    const auto& b = *B(impl_);
++    const bool portrait = b.view_h >= b.view_w;
++    *w = portrait ? b.view_w : b.view_w * 66 / 100;
++    *h = portrait ? b.view_h * 58 / 100 : b.view_h;
++    return true;
++}
++
++void HostWindow::load_input_config(const char*, bool, int, const char*, const char*) {}
++void HostWindow::set_fullscreen(int) {}
++int HostWindow::fullscreen() const { return 2; }
++void HostWindow::adjust_scale(int) {}
++void HostWindow::set_volume(int) {}
++int HostWindow::volume() const { return 0; }
++int HostWindow::window_scale() const { return 1; }
++void HostWindow::set_linear_filter(bool) {}
++bool HostWindow::linear_filter() const { return false; }
++void HostWindow::set_integer_scale(bool v) { if (impl_) B(impl_)->s.integer_scale = v; }
++bool HostWindow::integer_scale() const { return impl_ && B(impl_)->s.integer_scale; }
++void HostWindow::set_scanlines(bool, int) {}
++bool HostWindow::scanlines() const { return false; }
++int HostWindow::scanline_strength() const { return 0; }
++bool HostWindow::saved_audio_enhanced(bool&) const { return false; }
++void HostWindow::save_audio_enhanced(bool) {}
++void HostWindow::set_audio_enabled(bool) {}
++bool HostWindow::audio_enabled() const { return false; }
++void HostWindow::set_resize_driven_view(bool) {}
++
++void HostWindow::configure_touch(bool policy, std::uint32_t claims, int, bool) {
++    if (!impl_) return;
++    auto& b = *B(impl_);
++    b.touch_policy = policy; b.touch_claims = claims;
++    TouchHub& hub = TouchHub::instance();
++    hub.set_claims(policy ? claims : 0);
++    hub.set_timing(350, policy && (claims & kTouchClaimLongPress) ? 450 : 650);
++}
++void HostWindow::set_touch_config_dir(const char*) {}
++bool HostWindow::touch_controls_available() const { return true; }
++bool HostWindow::touch_pad_visible() const { return true; }
++void HostWindow::set_touch_pad_visible(bool) {}
++void HostWindow::set_view_margins(std::uint32_t l, std::uint32_t r, std::uint32_t t, std::uint32_t bo) {
++    if (!impl_) return;
++    auto& b = *B(impl_); b.margin_l = l; b.margin_r = r; b.margin_t = t; b.margin_b = bo;
++}
++// Host overlays are animated (touch trails, pulsing panels): wrong for e-ink.
++void HostWindow::set_host_overlay(void (*)(HostOverlay*)) {}
++float HostWindow::px_per_mm() const { return 300.0f / 25.4f; }
++void HostWindow::set_presentation_anchor_top(bool) {}
++void HostWindow::set_scene_presentation(bool, bool) {}
++bool HostWindow::wait_for_foreground() { return true; }
++void HostWindow::haptic_pulse(int, float) {}
++void host_haptic_pulse(int, float) {}
++void host_request_settings_menu() { g_settings_menu_requested.store(true); }
++
++void HostWindow::set_fps_readout(bool on) { if (impl_) B(impl_)->s.show_fps = on; }
++bool HostWindow::fps_readout() const { return impl_ && B(impl_)->s.show_fps; }
++bool HostWindow::assist_tools_enabled() const { return true; }
++int HostWindow::fast_forward_multiplier() const { return 4; }
++
++void HostWindow::present(const uint8_t* rgb) {
++    if (!impl_ || !rgb) return;
++    auto& b = *B(impl_);
++    const size_t bytes = size_t(b.width) * b.height * 3;
++    b.pending.assign(rgb, rgb + bytes);
++    b.have_pending = true;
++    maybe_push(b, false);
++}
++void HostWindow::present(const uint8_t* rgb, unsigned sw, unsigned sh) {
++    if (!impl_ || !rgb) return;
++    auto& b = *B(impl_);
++    if (!sw || !sh || (int(sw) == b.width && int(sh) == b.height)) { present(rgb); return; }
++    std::vector<uint8_t> tmp(size_t(b.width) * b.height * 3);
++    for (int y = 0; y < b.height; ++y)
++        for (int x = 0; x < b.width; ++x) {
++            const size_t sy = size_t(y) * sh / b.height, sx = size_t(x) * sw / b.width;
++            std::memcpy(&tmp[(size_t(y) * b.width + x) * 3], rgb + (sy * sw + sx) * 3, 3);
++        }
++    present(tmp.data());
++}
++bool HostWindow::hd_jobs_available() { return false; }
++bool HostWindow::present_hd(const gba::GbaHighResolutionFrame::DrawFrame&) { return false; }
++bool HostWindow::readback_hd(std::vector<uint8_t>&, unsigned&, unsigned&) { return false; }
++#if defined(GBARECOMP_NATIVE_DRAW_JOBS)
++bool HostWindow::present_native(const std::shared_ptr<const gba::GbaNativeDrawFrame>&) { return false; }
++bool HostWindow::readback_native(const std::shared_ptr<const gba::GbaNativeDrawFrame>&, std::vector<uint8_t>&) { return false; }
++#endif
++
++// No speaker on Kobo: PCM is dropped.
++void HostWindow::push_audio_samples(const int16_t*, std::size_t) {}
++void HostWindow::push_audio_block(const int16_t*, std::size_t, uint32_t) {}
++void HostWindow::push_audio_stereo_block(const int16_t*, std::size_t, uint32_t) {}
++void HostWindow::reset_audio() {}
++
++void HostWindow::service_events() {}
++
++HostWindow::Events HostWindow::pump() {
++    Events e;
++    if (!impl_) return e;
++    auto& b = *B(impl_);
++    drain_inputs(b);
++    if (b.touch_policy) {
++        TouchHub& hub = TouchHub::instance();
++        hub.advance(touch_clock_ms());
++        if (!hub.take_host_actions().empty()) b.menu_requested = true;
++    }
++    if (g_settings_menu_requested.exchange(false)) b.menu_requested = true;
++    if (b.menu_requested) { b.menu_requested = false; run_menu(b); }
++    // A frame held back by the fps cap still reaches the panel once motion stops.
++    maybe_push(b, false);
++    e.keyinput = uint16_t(0x03FF & ~b.pad_keys);
++    e.fast_forward = b.turbo;
++    e.save_slot = b.save_slot; b.save_slot = 0;
++    e.load_slot = b.load_slot; b.load_slot = 0;
++    e.quit = b.quit;
++    if (e.quit) e.terminating = true;
++    return e;
++}
++
++} // namespace gbarecomp

@@ -1,0 +1,11 @@
+format_version = 1
+# Kobo default: no mods on. Toggle them from MENU > Mods... on the device.
+[[package]]
+id = "pokemon-emerald.enhancement.widescreen"
+version = "0.2.0"
+[[feature]]
+package_id = "pokemon-emerald.enhancement.widescreen"
+id = "widescreen"
+enabled = false
+[feature.values]
+aspect = "fit"
