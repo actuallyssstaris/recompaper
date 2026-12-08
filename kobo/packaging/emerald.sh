@@ -1,12 +1,6 @@
-# NickelMenu normally passes these on. Work them out if it didn't.
-[ -z "$PRODUCT" ] && [ -x /bin/kobo_config.sh ] && PRODUCT=$(/bin/kobo_config.sh 2>/dev/null)
-[ -z "$PLATFORM" ] && PLATFORM=$(dd if=/dev/mmcblk0 bs=512 skip=1024 count=1 2>/dev/null | grep -o '[a-z0-9-]*' | head -n 1)
-export PRODUCT PLATFORM
-log "product=$PRODUCT platform=$PLATFORM"
 #!/bin/sh
 # Starts Emerald from NickelMenu. Nickel is stopped while you play and started
-# again when you quit. Don't run this over ssh: Nickel needs the environment
-# NickelMenu gives it.
+# again when you quit. The Nickel stop/start steps follow KOReader's launcher.
 PATH="/sbin:/bin:/usr/sbin:/usr/bin:/usr/lib"
 DIR=$(cd "$(dirname "$0")" && pwd)
 LOG="$DIR/emerald.log"
@@ -17,23 +11,37 @@ log() { echo "$(date '+%F %T') $*" >>"$LOG"; }
 [ -f "$LOG" ] && [ "$(wc -c <"$LOG")" -gt 524288 ] && mv -f "$LOG" "$LOG.1"
 log "=== start"
 
-# NickelMenu normally passes these on. Work them out if it didn't.
-[ -z "$PRODUCT" ] && [ -x /bin/kobo_config.sh ] && PRODUCT=$(/bin/kobo_config.sh 2>/dev/null)
-export PRODUCT PLATFORM
-log "product=$PRODUCT platform=$PLATFORM"
 if [ ! -f "$ROM" ]; then
     log "no ROM: put your Pokemon Emerald (USA) dump at $DIR/emerald.gba"
     exit 1
 fi
 
+# Find out which Kobo this is, the same way KOReader does.
+[ -z "$PRODUCT" ] && export $(grep -s -e '^PRODUCT=' "/proc/$(pidof -s udevd)/environ")
+[ -z "$PLATFORM" ] && export $(grep -s -e '^PLATFORM=' "/proc/$(pidof -s udevd)/environ")
+[ -z "$PRODUCT" ] && PRODUCT=$(/bin/kobo_config.sh 2>/dev/null)
+if [ -z "$PRODUCT" ] && [ -e /usr/libexec/platform/utils.sh ]; then
+    . /usr/libexec/platform/utils.sh
+    PRODUCT=$(get_product_name)
+fi
+export PRODUCT PLATFORM
+
+# Started from somewhere other than Nickel: borrow the bits we need from it.
+if pidof nickel >/dev/null 2>&1 && [ -z "$NICKEL_HOME" ]; then
+    export $(grep -s -E -e '^(DBUS_SESSION_BUS_ADDRESS|NICKEL_HOME|WIFI_MODULE|LANG|INTERFACE)=' \
+        "/proc/$(pidof -s nickel)/environ")
+fi
+log "product=$PRODUCT platform=$PLATFORM fw=$(cut -f3 -d, /mnt/onboard/.kobo/version 2>/dev/null)"
+
 # --- stop Nickel ---
-# Wi-Fi (dhcpcd, wpa_supplicant) and Bluetooth are left running for link play
-# and headphones.
+# Wi-Fi and Bluetooth stay up for link play and headphones.
 sync
-killall -q -TERM nickel hindenburg sickel fickel adobehost foxitpdf iink fmon 2>/dev/null
-i=0; while pidof nickel >/dev/null 2>&1 && [ $i -lt 20 ]; do usleep 250000; i=$((i+1)); done
+killall -q -TERM nickel hindenburg sickel fickel strickel fontickel adobehost foxitpdf iink fmon \
+    nanoclock.lua memorylogger QtWebEngineProcess 2>/dev/null
+i=0; while pidof nickel >/dev/null 2>&1 && [ $i -lt 16 ]; do usleep 250000; i=$((i+1)); done
 killall -q -KILL nickel 2>/dev/null
-# Keep the CPU awake and fast while playing.
+# udev writes to this; with Nickel gone it would hang.
+rm -f /tmp/nickel-hardware-status
 echo performance >/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null
 
 cd "$DIR"
@@ -49,8 +57,7 @@ while :; do
     fi
     [ -f "$DIR/gba_bios.bin" ] && set -- --bios "$DIR/gba_bios.bin" "$@"
     ./EmeraldRecomp --rom "$ROM" --window "$@" >>"$LOG" 2>&1
-    rc=$?
-    log "exit $rc"
+    log "exit $?"
     [ -f "$DIR/.restart" ] || break   # the menu asked for a restart
     log "restart: $(cat "$DIR/.restart")"
 done
@@ -59,8 +66,20 @@ sync
 # --- restart Nickel ---
 echo interactive >/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null
 cd /
-if [ -x /etc/init.d/on-animator.sh ]; then :; fi
-( /usr/local/Kobo/hindenburg & ) >/dev/null 2>&1
-LIBC_FATAL_STDERR_=1 /usr/local/Kobo/nickel -platform kobo -skipFontLoad >/dev/null 2>&1 &
-[ -x /usr/local/Kobo/sickel ] && ( /usr/local/Kobo/sickel -platform kobo:noscreen & ) >/dev/null 2>&1
+unset OLDPWD
+[ -x /etc/init.d/on-animator.sh ] && ( /etc/init.d/on-animator.sh & ) >/dev/null 2>&1
+if [ -e /etc/init.d/z-nickel-hardware-status ]; then
+    # Newer firmware: use its own start scripts.
+    unset LD_LIBRARY_PATH
+    /etc/init.d/z-nickel-hardware-status
+    sync
+    /etc/rc.local
+else
+    export LD_LIBRARY_PATH="/usr/local/Kobo"
+    rm -f /tmp/nickel-hardware-status
+    mkfifo /tmp/nickel-hardware-status
+    ( /usr/local/Kobo/hindenburg & ) >/dev/null 2>&1
+    LIBC_FATAL_STDERR_=1 /usr/local/Kobo/nickel -platform kobo -skipFontLoad >/dev/null 2>&1 &
+    [ "$PLATFORM" != "freescale" ] && udevadm trigger &
+fi
 log "nickel restarted"
