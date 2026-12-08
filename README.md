@@ -63,12 +63,14 @@ Quitting the game takes you back to the Kobo home screen. If something goes wron
 | Top half | the game (taps go to the game's own touch controls) |
 | Bottom half | d-pad, A, B, L, R, Start, Select |
 | MENU / power button | open the menu |
+| Left edge, swipe up or down | front light, like the Kobo reader |
 
 | Landscape | |
 |---|---|
 | Left side | d-pad, L, Select |
 | Right side | A, B, R, Start, fast forward |
 | MENU / power button | open the menu |
+| Left edge, swipe up or down | front light, like the Kobo reader |
 
 ## Settings
 
@@ -79,11 +81,12 @@ Everything is in the in-game menu and saved to `.adds/emerald/kobo.ini`.
 | `color` | on, or off for grayscale |
 | `orientation` | portrait, landscape, landscape_flipped |
 | `refresh` | fast, balanced, quality |
-| `fps` | screen updates per second (4 to 30) |
+| `fps` | screen updates per second (4 to 60) |
 | `full_every` | full flash after this many updates, 0 for never |
 | `saturation` / `contrast` | colour boost in % |
 | `touch_flip_landscape` | turn on if taps land mirrored when sideways |
 | `sound` / `volume` | Bluetooth sound on or off, volume in % |
+| `battery_save` | save state to its own slot when the battery hits 10% |
 
 ## Sound
 

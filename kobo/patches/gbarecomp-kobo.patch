@@ -151,10 +151,10 @@ index 0000000..bac1dc9
 +}
 diff --git a/src/runtime/host_window_kobo.cpp b/src/runtime/host_window_kobo.cpp
 new file mode 100644
-index 0000000..605b87d
+index 0000000..bb8c107
 --- /dev/null
 +++ b/src/runtime/host_window_kobo.cpp
-@@ -0,0 +1,1600 @@
+@@ -0,0 +1,1735 @@
 +// Kobo host. Built with -DGBARECOMP_KOBO_HOST=ON.
 +// Screen through FBInk, touch and buttons from evdev, sound through ALSA
 +// (Bluetooth), settings in kobo.ini next to the exe.
@@ -218,7 +218,10 @@ index 0000000..605b87d
 +    bool sound = false;
 +    std::string sound_device = "auto";
 +    int volume = 80;
++    bool battery_save = true;   // save state to slot 10 at 10% battery
 +};
++constexpr int kBatterySlot = 10;
++constexpr int kBatteryLow = 10;
 +
 +std::string trim(std::string s) {
 +    const auto a = s.find_first_not_of(" \t\r\n");
@@ -256,7 +259,7 @@ index 0000000..605b87d
 +            s.refresh = v == "fast" ? Refresh::Fast : v == "quality" ? Refresh::Quality : Refresh::Balanced;
 +        else if (k == "dither") s.dither = truthy(v);
 +        else if (k == "scale") s.integer_scale = v == "integer";
-+        else if (k == "fps") s.fps = std::clamp(n, 2, 30);
++        else if (k == "fps") s.fps = std::clamp(n, 2, 60);
 +        else if (k == "full_every") s.full_every = std::clamp(n, 0, 10000);
 +        else if (k == "saturation") s.saturation = std::clamp(n, 0, 300);
 +        else if (k == "contrast") s.contrast = std::clamp(n, 50, 200);
@@ -268,6 +271,7 @@ index 0000000..605b87d
 +        else if (k == "sound") s.sound = truthy(v);
 +        else if (k == "sound_device") s.sound_device = v.empty() ? "auto" : v;
 +        else if (k == "volume") s.volume = std::clamp(n, 0, 100);
++        else if (k == "battery_save") s.battery_save = truthy(v);
 +    }
 +}
 +
@@ -289,7 +293,8 @@ index 0000000..605b87d
 +          << "show_fps = " << (s.show_fps ? "on" : "off") << "\n"
 +          << "sound = " << (s.sound ? "on" : "off") << "\n"
 +          << "sound_device = " << s.sound_device << "\n"
-+          << "volume = " << s.volume << "\n";
++          << "volume = " << s.volume << "\n"
++          << "battery_save = " << (s.battery_save ? "on" : "off") << "\n";
 +        if (s.touch_swap >= 0) f << "touch_swap = " << s.touch_swap << "\n";
 +        if (s.touch_mirror_x >= 0) f << "touch_mirror_x = " << s.touch_mirror_x << "\n";
 +        if (s.touch_mirror_y >= 0) f << "touch_mirror_y = " << s.touch_mirror_y << "\n";
@@ -450,7 +455,12 @@ index 0000000..605b87d
 +}
 +
 +// ---------------------------------------------------------------- input
-+struct Contact { bool active = false; int x = 0, y = 0; int pointer = 0; bool game = false; int view_x = 0, view_y = 0; };
++struct Contact {
++    bool active = false; int x = 0, y = 0; int pointer = 0; bool game = false; int view_x = 0, view_y = 0;
++    // Left-edge swipe for the front light: 1 = not sure yet, 2 = adjusting.
++    int edge = 0, x0 = 0, y0 = 0, light0 = 0;
++    std::chrono::steady_clock::time_point t0{};
++};
 +constexpr int kSlots = 10;
 +
 +struct Button { int x, y, w, h; uint16_t mask; const char* label; int action; };
@@ -497,6 +507,10 @@ index 0000000..605b87d
 +    uint32_t margin_l = 0, margin_r = 0, margin_t = 0, margin_b = 0;
 +    // Pending events produced by the menu.
 +    int save_slot = 0, load_slot = 0;
++    // Front light (sysfs) and low battery watch.
++    std::string light_path; int light_max = 0, light_level = -1;
++    std::chrono::steady_clock::time_point battery_t{};
++    bool battery_saved = false;
 +    int frames = 0; std::chrono::steady_clock::time_point fps_t0{}; float measured_fps = 0;
 +    // Sound, link play, fonts.
 +    kobo::Audio audio;
@@ -829,14 +843,91 @@ index 0000000..605b87d
 +    TouchHub::instance().submit(e);
 +}
 +
++// ---- Front light
++// Same files KOReader uses. mxc_msp430.0 is 0-100 on recent Kobos (Clara
++// Colour included); otherwise take the first backlight sysfs offers.
++int read_int(const std::string& path, int fallback) {
++    std::ifstream f(path);
++    int v;
++    return (f >> v) ? v : fallback;
++}
++
++void light_find(Backend& b) {
++    const std::string msp = "/sys/class/backlight/mxc_msp430.0";
++    if (fs::exists(msp + "/brightness")) {
++        b.light_path = msp + "/brightness";
++        b.light_max = read_int(msp + "/max_brightness", 100);
++    } else {
++        std::error_code ec;
++        for (const auto& d : fs::directory_iterator("/sys/class/backlight", ec)) {
++            const std::string p = d.path().string();
++            if (fs::exists(p + "/brightness") && read_int(p + "/max_brightness", 0) > 0) {
++                b.light_path = p + "/brightness";
++                b.light_max = read_int(p + "/max_brightness", 100);
++                break;
++            }
++        }
++    }
++    if (b.light_max <= 0) b.light_path.clear();
++    if (!b.light_path.empty())
++        std::fprintf(stderr, "host_kobo: front light %s (max %d)\n", b.light_path.c_str(), b.light_max);
++}
++
++int light_get(Backend& b) {
++    // actual_brightness when there is one; brightness otherwise.
++    const std::string dir = fs::path(b.light_path).parent_path().string();
++    b.light_level = read_int(dir + "/actual_brightness", read_int(b.light_path, 0));
++    return b.light_level;
++}
++
++void light_set(Backend& b, int v) {
++    v = std::clamp(v, 0, b.light_max);
++    if (v == b.light_level) return;
++    std::ofstream f(b.light_path);
++    if (f << v) b.light_level = v;
++}
++
 +// Called at every SYN_REPORT with the contact table settled.
 +void settle_contacts(Backend& b, bool prev_active[kSlots]) {
 +    uint16_t keys = 0;
 +    bool turbo = false;
 +    for (int i = 0; i < kSlots; ++i) {
 +        Contact& c = b.contacts[i];
-+        if (c.active && !prev_active[i]) {
++        const bool fresh = c.active && !prev_active[i];
++        if (fresh) {
 +            c.pointer = b.next_pointer++;
++            c.edge = 0;
++            // Starts on the far left edge: might be a front light swipe, like
++            // in the Kobo reader. Wait a moment before deciding.
++            if (!b.light_path.empty() && c.x < std::max(12, b.view_w / 25)) {
++                c.edge = 1; c.x0 = c.x; c.y0 = c.y; c.t0 = std::chrono::steady_clock::now();
++                c.game = false;
++                continue;
++            }
++        }
++        if (c.edge) {
++            if (!c.active) { c.edge = 0; continue; }
++            if (c.edge == 1) {
++                if (std::abs(c.y - c.y0) > b.view_h / 40) {
++                    c.edge = 2;
++                    c.light0 = b.light_level >= 0 ? b.light_level : light_get(b);
++                } else if (std::chrono::steady_clock::now() - c.t0 > std::chrono::milliseconds(150) ||
++                           std::abs(c.x - c.x0) > b.view_w / 40) {
++                    c.edge = 0;   // a normal touch after all
++                    c.game = in_game(b, c.x, c.y);
++                    if (c.game) submit_touch(b, c, TouchPhase::Down);
++                    else if (const Button* bt = hit(b, c.x, c.y))
++                        if (bt->action == ActMenu) b.menu_requested = true;
++                } else {
++                    continue;
++                }
++            }
++            if (c.edge == 2) {
++                // Full height of the screen = 1.5x the whole range. Up = brighter.
++                light_set(b, c.light0 + (c.y0 - c.y) * b.light_max * 3 / (2 * std::max(1, b.view_h)));
++                continue;
++            }
++        } else if (fresh) {
 +            c.game = in_game(b, c.x, c.y);
 +            if (c.game) submit_touch(b, c, TouchPhase::Down);
 +            else if (const Button* bt = hit(b, c.x, c.y)) {
@@ -1001,15 +1092,28 @@ index 0000000..605b87d
 +    return trim(s);
 +}
 +
++const char* const kBatteryDirs[] = {"/sys/class/power_supply/battery",
++                                    "/sys/class/power_supply/mc13892_bat",
++                                    "/sys/class/power_supply/bd71827_bat"};
++
++// Battery %, or -1. charging is set when it's plugged in.
++int battery_percent(bool* charging = nullptr) {
++    for (const char* d : kBatteryDirs) {
++        const std::string cap = read_line((std::string(d) + "/capacity").c_str());
++        if (cap.empty()) continue;
++        if (charging) {
++            const std::string st = read_line((std::string(d) + "/status").c_str());
++            *charging = st == "Charging" || st == "Full";
++        }
++        return std::atoi(cap.c_str());
++    }
++    return -1;
++}
++
 +// Battery % and clock for the top bar.
 +std::string status_text() {
-+    std::string bat;
-+    for (const char* p : {"/sys/class/power_supply/battery/capacity",
-+                          "/sys/class/power_supply/mc13892_bat/capacity",
-+                          "/sys/class/power_supply/bd71827_bat/capacity"}) {
-+        bat = read_line(p);
-+        if (!bat.empty()) break;
-+    }
++    const int pct = battery_percent();
++    const std::string bat = pct < 0 ? std::string() : std::to_string(pct);
 +    const std::time_t t = std::time(nullptr);
 +    char clock[8];
 +    std::strftime(clock, sizeof clock, "%H:%M", std::localtime(&t));
@@ -1315,10 +1419,19 @@ index 0000000..605b87d
 +            const std::string d = file_date(state_file(b, s));
 +            items.push_back({"Slot " + std::to_string(s), s, d.empty() ? "empty" : d});
 +        }
++        // Slot 10 is written by itself when the battery runs low.
++        const std::string bd = file_date(state_file(b, kBatterySlot));
++        if (!bd.empty()) items.push_back({"Low battery save", kBatterySlot, bd});
++        items.push_back({"Save when battery is low", 100, on_off(b.s.battery_save)});
 +        const int slot = run_list(b, "Save and load", items, true,
 +                                  b.netplay ? "Not during link play" : "");
 +        if (slot < 0) return false;
++        if (slot == 100) { b.s.battery_save = !b.s.battery_save; continue; }
 +        if (b.netplay) continue;
++        if (slot == kBatterySlot) {
++            if (run_list(b, "Low battery save", {{"Load", 2}}) == 2) { b.load_slot = slot; return true; }
++            continue;
++        }
 +        const bool has = fs::exists(state_file(b, slot));
 +        std::vector<MenuItem> act = {{"Save here", 1}};
 +        if (has) act.push_back({"Load", 2});
@@ -1467,8 +1580,8 @@ index 0000000..605b87d
 +        case 4: b.s.refresh = Refresh((int(b.s.refresh) + 1) % 3); break;
 +        case 5: b.s.dither = !b.s.dither; break;
 +        case 6: b.s.integer_scale = !b.s.integer_scale; break;
-+        case 7: { static const int steps[] = {4, 6, 8, 12, 20, 30};
-+                  int k = 0; while (k < 6 && steps[k] <= b.s.fps) ++k; b.s.fps = steps[k % 6]; } break;
++        case 7: { static const int steps[] = {4, 6, 8, 12, 20, 30, 60};
++                  int k = 0; while (k < 7 && steps[k] <= b.s.fps) ++k; b.s.fps = steps[k % 7]; } break;
 +        case 8: b.s.saturation = b.s.saturation >= 200 ? 100 : b.s.saturation + 20; break;
 +        case 9: b.s.show_fps = !b.s.show_fps; break;
 +        }
@@ -1478,7 +1591,7 @@ index 0000000..605b87d
 +// ---- Home
 +void run_menu(Backend& b) {
 +    TouchHub::instance().cancel_all(touch_clock_ms());
-+    for (auto& c : b.contacts) c.active = false;
++    for (auto& c : b.contacts) { c.active = false; c.edge = 0; }
 +    b.pad_keys = 0; b.turbo = false;
 +    const Settings before = b.s;
 +    for (;;) {
@@ -1533,6 +1646,7 @@ index 0000000..605b87d
 +    if (const char* d = std::getenv("EMERALD_KOBO_DIR")) b->dir = d;
 +    load_settings(b->dir / "kobo.ini", b->s);
 +    if (!fs::exists(b->dir / "kobo.ini")) save_settings(b->dir / "kobo.ini", b->s);
++    light_find(*b);
 +
 +    b->cfg.is_quiet = true;
 +    b->fbfd = fbink_open();
@@ -1736,6 +1850,27 @@ index 0000000..605b87d
 +    if (!impl_) return e;
 +    auto& b = *B(impl_);
 +    drain_inputs(b);
++    // A finger resting on the left edge without moving: decide now.
++    for (const auto& c : b.contacts)
++        if (c.edge == 1) {
++            bool now[kSlots];
++            for (int i = 0; i < kSlots; ++i) now[i] = b.contacts[i].active;
++            settle_contacts(b, now);
++            break;
++        }
++    // Low battery: one save state to slot 10, then not again until charged.
++    const auto tnow = std::chrono::steady_clock::now();
++    if (tnow - b.battery_t > std::chrono::seconds(30)) {
++        b.battery_t = tnow;
++        bool charging = false;
++        const int pct = battery_percent(&charging);
++        if (pct > kBatteryLow + 5 || charging) b.battery_saved = false;
++        else if (pct >= 0 && pct <= kBatteryLow && b.s.battery_save && !b.battery_saved && !b.netplay) {
++            b.battery_saved = true;
++            b.save_slot = kBatterySlot;
++            std::fprintf(stderr, "host_kobo: battery %d%%, saving to slot %d\n", pct, kBatterySlot);
++        }
++    }
 +    if (b.touch_policy) {
 +        TouchHub& hub = TouchHub::instance();
 +        hub.advance(touch_clock_ms());
