@@ -1,3 +1,8 @@
+# NickelMenu normally passes these on. Work them out if it didn't.
+[ -z "$PRODUCT" ] && [ -x /bin/kobo_config.sh ] && PRODUCT=$(/bin/kobo_config.sh 2>/dev/null)
+[ -z "$PLATFORM" ] && PLATFORM=$(dd if=/dev/mmcblk0 bs=512 skip=1024 count=1 2>/dev/null | grep -o '[a-z0-9-]*' | head -n 1)
+export PRODUCT PLATFORM
+log "product=$PRODUCT platform=$PLATFORM"
 #!/bin/sh
 # Starts Emerald from NickelMenu. Nickel is stopped while you play and started
 # again when you quit. Don't run this over ssh: Nickel needs the environment
@@ -12,10 +17,10 @@ log() { echo "$(date '+%F %T') $*" >>"$LOG"; }
 [ -f "$LOG" ] && [ "$(wc -c <"$LOG")" -gt 524288 ] && mv -f "$LOG" "$LOG.1"
 log "=== start"
 
-if [ -z "$PRODUCT" ] || [ -z "$PLATFORM" ]; then
-    log "refusing: not launched from Nickel (PRODUCT/PLATFORM unset)"
-    exit 1
-fi
+# NickelMenu normally passes these on. Work them out if it didn't.
+[ -z "$PRODUCT" ] && [ -x /bin/kobo_config.sh ] && PRODUCT=$(/bin/kobo_config.sh 2>/dev/null)
+export PRODUCT PLATFORM
+log "product=$PRODUCT platform=$PLATFORM"
 if [ ! -f "$ROM" ]; then
     log "no ROM: put your Pokemon Emerald (USA) dump at $DIR/emerald.gba"
     exit 1
@@ -42,6 +47,7 @@ while :; do
         rm -f "$DIR/.netplay"
         log "link play: $*"
     fi
+    [ -f "$DIR/gba_bios.bin" ] && set -- --bios "$DIR/gba_bios.bin" "$@"
     ./EmeraldRecomp --rom "$ROM" --window "$@" >>"$LOG" 2>&1
     rc=$?
     log "exit $rc"
